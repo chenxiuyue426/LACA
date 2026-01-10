@@ -273,14 +273,108 @@ def calculate_reward(replica_p,n_g,n_e,expert_gradsize,token_size,gpu_links,expe
     # Latency = max over all GPUs of:
     #   - Communication time (sum of incoming comm links)
     #   - Computation time (compute_ratio * token_size^2 * ops / FLOPS)
-    #   - Replica transfer time (sum of replica transfer links)
+    #   - Replica transfer time (considering parallel transfer and bandwidth contention)
+    # Note: Replica transfer is bidirectional (send and receive), so we multiply by 2
     T_latency = max([
         sum(gpu_links[:, g, 1]) +  # Sum of incoming communication times
         expert_load[g, 0] * (token_size ** 2) * 2 * 4 * 3 / configs.FLOPS +  # Computation time
-        sum(gpu_links[:, g, 2]) * 2  # Sum of replica transfer times (multiplied by 2 for bidirectional)
+        _calculate_replica_transfer_time_with_bandwidth_contention(g, gpu_links, expert_gradsize, n_g) * 2  # Replica transfer time (unidirectional) * 2 for bidirectional
         for g in range(n_g)
     ])
     return T_latency
+
+
+def _calculate_replica_transfer_time_with_bandwidth_contention(target_gpu, gpu_links, expert_size, n_g):
+    '''
+    Calculate replica transfer time considering parallel transfer and bandwidth contention.
+    
+    When multiple GPUs simultaneously transfer replicas to target_gpu, they compete for
+    the receiving bandwidth of target_gpu. We use two models:
+    1. If transfers are truly parallel (different physical links): take max
+    2. If transfers share bandwidth (same physical link): sum total data and divide by bandwidth
+    
+    Note: In premoe implementation (batch_isend_irecv), multiple experts are transferred in parallel
+    using the same bandwidth, so we need to consider bandwidth contention.
+    
+    Args:
+        target_gpu: target GPU index
+        gpu_links: [n_g, n_g, 4] GPU communication links [bandwidth, comm_time, replica_time, total_time]
+                  gpu_links[i, j, 0]: bandwidth from GPU i to GPU j
+                  gpu_links[i, j, 2]: replica transfer time from GPU i to GPU j
+        expert_size: expert parameter size (used for backward calculation)
+        n_g: number of GPUs
+    
+    Returns:
+        replica_transfer_time: total replica transfer time considering bandwidth contention (unidirectional)
+    '''
+    # Get all incoming replica transfer times and bandwidths
+    incoming_replica_times = []
+    incoming_bandwidths = []
+    total_replica_data_size = 0.0
+    
+    for source_gpu in range(n_g):
+        if source_gpu != target_gpu:
+            # gpu_links[source_gpu, target_gpu, 2] is the replica transfer time from source_gpu to target_gpu
+            replica_time = gpu_links[source_gpu, target_gpu, 2]
+            bandwidth = gpu_links[source_gpu, target_gpu, 0]
+            
+            if replica_time > 1e-9 and bandwidth > 1e-9:  # Only consider non-zero transfers
+                incoming_replica_times.append(replica_time)
+                incoming_bandwidths.append(bandwidth)
+                # Reverse calculate data size from replica_time
+                # Formula: replica_time = replica_count * (2 * expert_size * data_size) / bandwidth
+                # So: replica_count * 2 * expert_size * data_size = replica_time * bandwidth
+                # We use this to estimate total data size for bandwidth contention calculation
+                estimated_data_size = replica_time * bandwidth
+                total_replica_data_size += estimated_data_size
+    
+    if len(incoming_replica_times) == 0:
+        return 0.0
+    elif len(incoming_replica_times) == 1:
+        # Single transfer, no contention
+        return incoming_replica_times[0]
+    else:
+        # Multiple transfers: consider bandwidth contention
+        # Model 1: Parallel transfers on different links (optimistic) - take max
+        # Model 2: Shared bandwidth (pessimistic) - sum total data and divide by min bandwidth
+        # We use a hybrid approach based on bandwidth similarity
+        
+        min_bandwidth = min(incoming_bandwidths)
+        max_bandwidth = max(incoming_bandwidths)
+        if max_bandwidth > 1e-9:
+            bandwidth_variance = (max_bandwidth - min_bandwidth) / max_bandwidth
+        else:
+            bandwidth_variance = 0.0
+        
+        # If bandwidths differ significantly (>30%), assume parallel (different physical links)
+        # This accounts for intra-node vs inter-node bandwidth differences
+        if bandwidth_variance > 0.3:
+            # Parallel transfers: take maximum (each uses its own physical link)
+            # This is optimistic but realistic when bandwidths differ significantly
+            max_transfer_time = max(incoming_replica_times)
+            return max_transfer_time
+        else:
+            # Shared bandwidth: transfers compete for the same physical link
+            # Calculate total data size and divide by effective bandwidth
+            # Use minimum bandwidth as conservative estimate (worst-case contention)
+            effective_bandwidth = min_bandwidth  # Conservative: use minimum available bandwidth
+            
+            # Recalculate transfer time with bandwidth contention
+            # replica_time = (total_data_size) / effective_bandwidth
+            # But we need to account for the coefficient: 2 * expert_size * data_size
+            # Actually, since total_replica_data_size already includes the coefficient effect,
+            # we can directly use: replica_time = total_replica_data_size / effective_bandwidth
+            # However, this might double-count the coefficient, so we use a more conservative approach:
+            # Sum of replica_times weighted by bandwidth ratio
+            if effective_bandwidth > 1e-9:
+                # Conservative model: sum all data sizes and divide by min bandwidth
+                # This assumes worst-case contention where all transfers compete
+                replica_transfer_time = total_replica_data_size / effective_bandwidth
+            else:
+                # Fallback: use maximum transfer time
+                replica_transfer_time = max(incoming_replica_times)
+            
+            return replica_transfer_time
 
 def calculate_baseline_latency(data, n_g, n_e, exp_per_gpu, token_size, expert_size, gpu_links_base):
     '''

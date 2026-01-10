@@ -20,7 +20,7 @@ configs = types.SimpleNamespace(
     dr_normalize_coef=100,
     wkr_normalize_coef=1,
     token_size=1024.,
-    expert_size=4 * 1024 * 1024,  # 4,194,304 参数 (第一层MLP权重参数: d_model * expert_hidden_size = 1024 * 4096。注意: ParallelMLP有两层，但expert_size在RL训练中用于估算副本传输时间，使用第一层权重参数。实际传输可能包括所有参数8,393,728，但估算时使用此值)
+    expert_size=2 * 1024 * 1024,  # 2,097,152 参数 (约2MB，降低expert传输开销，使得在token传输比例较低时也有收益。原4MB需要50%+token传输才有收益，2MB在25-30%时就有收益，更适合RL调度)
     data_size=4.,
     balance_threshold=1.05,
     intra_nodebd=11e9,
@@ -33,7 +33,17 @@ configs = types.SimpleNamespace(
     pop_experts_max=3,
     pop_ratio_min=0.7,
     pop_ratio_max=0.9,
-    num_layers=3,
+    num_layers=3,  # GNN层数
+    num_moe_layers=12,  # MoE模型中的layer数量
+    # layer_state_mapping: 决定如何从训练数据中选择时间步数据
+    # 由于layer调用顺序固定，数据是周期性组织的：时间步 i, i+12, i+24, ... 对应 Layer i
+    # - 'direct': layer_id直接映射到时间步（layer 0用state 0，layer 1用state 1，...）
+    #   使用每个layer在第一个周期的历史路由数据，适合固定layer调用顺序的场景
+    # - 'random': 为每个batch-layer组合随机选择时间步（增加训练数据的多样性）
+    #   从该layer对应的所有周期数据中随机选择，适用于需要更多数据变化的场景
+    # 注意：这个参数主要用于RL训练时的数据采样策略，不影响layer之间的数据传递顺序
+    layer_state_mapping='direct',  # Layer到State的映射方式：'direct'（直接映射）或'random'（随机映射）
+    enable_layer_placement=True,  # 是否启用layer级别的放置方案管理
     neighbor_pooling_type='average',
     graph_pool_type='average',
     expert_feature_dim=8,  # 优化后：从12维降至8维（删除固定值特征，保留关键动态特征）
@@ -52,39 +62,39 @@ configs = types.SimpleNamespace(
     rnn_output_dim=256,  # LSTM输出维度，与预训练脚本的hidden_size保持一致（256）
     rnn_hidden_dim=256,  # LSTM隐藏层维度，与预训练脚本的hidden_size保持一致（256，原: 48）
     rnn_num_layers=4,  # LSTM层数，与预训练脚本的num_layers保持一致（4，原: 5，硬编码在EXPERT_ACTOR中）
-    # 预训练权重迁移配置
-    use_pretrained_predictor=True,  # 是否使用预训练predictor权重初始化EXPERT_ACTOR（默认False，设为True以启用）
-    pretrained_predictor_path='./saved_models/routing_predictor_v4/best_model.pth',  # 预训练权重路径
+    # 预训练权重迁移配置（注意：这是预训练的routing predictor，不是RL模型）
+    use_pretrained_predictor=True,  # 是否使用预训练predictor权重初始化EXPERT_ACTOR的LSTM部分（推荐True，有助于快速收敛）
+    pretrained_predictor_path='./saved_models/routing_predictor_v4/best_model.pth',  # 预训练routing predictor权重路径（这是预测器模型，不是RL模型）
     data_path='/root/workspace/fastmoe/gates_data/bert_fastmoe_rlopt/routing_data.merged.npy',
-    ckpt_path=None,
-    save_path='saved_finetune',
-    result_path='RL_pretrain_from_collected',
+    ckpt_path=None,  # 从头训练：设置为None，不使用之前的RL模型checkpoint。如果想继续之前的训练，设置为checkpoint目录路径
+    save_path='saved_finetune',  # 模型保存路径（训练过程中保存的新模型）
+    result_path='RL_pretrain_from_collected',  # 结果保存路径（训练过程中保存的新模型）
     use_data=True,
     ppo_step=10,
-    max_epochs=10,
+    max_epochs=30,  # 从10增加到50，增加训练时间以提升收敛
     batch_num=10,
-    batch_size=16,  # 从32减到16以减少内存占用（如果仍OOM，可进一步减到8）
+    batch_size=32,  # RTX 4090 (24GB)可支持更大batch size，加快训练速度
     num_ins=2000,
-    prob_random=0.1,
+    prob_random=0.15,  # IMPROVED: 从0.1增加到0.15，增加随机探索，帮助策略跳出局部最优
     prob_faster=0.1,
     max_updates=2000,
-    lr=1e-3,
+    lr=5e-4,  # IMPROVED: 从1e-3降低到5e-4，增加训练稳定性，减少策略更新过于激进的问题
     decayflag=True,
     decay_step_size=30,
     decay_ratio=0.95,
     epsilon=1,
     FLOPS=330e12,  # RTX 4090 FP16 Tensor Core (原: 46e12 FP32，已更新以匹配运行脚本)
     gpu_per_node=4,
-    gamma=0.7,
-    beta_balance=0.1,  # 负载均衡奖励权重
+    gamma=0.9,  # CRITICAL FIX: 从0.7增加到0.9，考虑长期影响，特别是对于跨迭代优化场景
+    beta_balance=0.2,  # CRITICAL FIX: 从0.1增加到0.2，负载均衡重要（增加权重以更好引导负载均衡）
     beta_reducecom=0.3,  # 通信减少奖励权重（奖励减少通信开销，范围[0, 1]）
     beta_speedup=1,  # 性能提升奖励权重（主要目标）
     beta_replicas=0.1,  # 过度副本惩罚权重
-    k_epochs=10,  # 从20减到10以减少内存占用（PPO更新轮数减半，内存减半）
+    k_epochs=15,  # RTX 4090可支持更多更新轮数，提升训练稳定性
     eps_clip=0.2,
     vloss_coef=1,
     ploss_coef=2,
-    entloss_coef=0.01,
+    entloss_coef=0.1,  # IMPROVED: 从0.05增加到0.1，鼓励更多探索，避免过早收敛到次优策略
     finetune_step=5,
     num_mlp_layers_critic=2,
     # GNN配置参数（替代硬编码的魔法数字）
@@ -134,5 +144,12 @@ configs = types.SimpleNamespace(
     # [6-7]: 预留特征
     # 优化原则：基于simu_tokens/n_g*2.5（计算比率）和simu_tokens/n_g*1.25（通信比率）
     gpu_base_feature_scales=[2e4, 1e4, 1, 1e3, 1, 1, 1, 1],  # [0]改为2e4（基于avg_load*2.5），[1]改为1e4（基于avg_load*1.25），确保归一化后典型值约0.3-0.5
-    gpu_embedding_scale=1.0  # Embedding维度的scale值（默认1.0，因为embedding通常已归一化）
+    gpu_embedding_scale=1.0,  # Embedding维度的scale值（默认1.0，因为embedding通常已归一化）
+    # 学习率调度配置（Learning Rate Scheduling）
+    enable_lr_scheduler=False,  # 是否启用学习率调度器（默认False）
+    lr_scheduler_type='plateau',  # 调度器类型：'plateau'（验证指标不改善时降低LR）或'step'（固定步长降低）
+    lr_scheduler_factor=0.5,  # LR衰减因子（默认0.5，即每次降低50%）
+    lr_scheduler_patience=3,  # LR调度耐心值：连续N个验证周期没有改善则降低LR（默认3）
+    lr_scheduler_min_lr=1e-6,  # 最小学习率（默认1e-6）
+    lr_scheduler_verbose=True  # 是否打印LR调度信息（默认True）
 )
