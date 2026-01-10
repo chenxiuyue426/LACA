@@ -189,29 +189,38 @@ def merge_state_dict(state_dict_rank0, state_dict_local, fp16):
 
     merge_model(state_dict_rank0["model"], state_dict_local["model"])
 
-    optimizer_rank0 = (
-        state_dict_rank0["optimizer"]["optimizer"]
-        if fp16
-        else state_dict_rank0["optimizer"]
-    )
-    optimizer_local = (
-        state_dict_local["optimizer"]["optimizer"]
-        if fp16
-        else state_dict_local["optimizer"]
-    )
+    # Only merge optimizer if it exists in both state dicts
+    # This handles cases where checkpoint was saved with --no-save-optim
+    if "optimizer" in state_dict_rank0 and "optimizer" in state_dict_local:
+        optimizer_rank0 = (
+            state_dict_rank0["optimizer"]["optimizer"]
+            if fp16
+            else state_dict_rank0["optimizer"]
+        )
+        optimizer_local = (
+            state_dict_local["optimizer"]["optimizer"]
+            if fp16
+            else state_dict_local["optimizer"]
+        )
 
-    for k, v in optimizer_local["state"].items():
-        optimizer_rank0["state"][k] = v
+        for k, v in optimizer_local["state"].items():
+            optimizer_rank0["state"][k] = v
 
-    if fp16:
-        for group_idx, param_group in enumerate(
-            state_dict_local["optimizer"]["fp32_from_fp16_params"]
-        ):
-            for param_in_group_idx, param in enumerate(param_group):
-                if param is not None:
-                    state_dict_rank0["optimizer"]["fp32_from_fp16_params"][group_idx][
-                        param_in_group_idx
-                    ] = param
+        if fp16:
+            for group_idx, param_group in enumerate(
+                state_dict_local["optimizer"]["fp32_from_fp16_params"]
+            ):
+                for param_in_group_idx, param in enumerate(param_group):
+                    if param is not None:
+                        state_dict_rank0["optimizer"]["fp32_from_fp16_params"][group_idx][
+                            param_in_group_idx
+                        ] = param
+    elif "optimizer" in state_dict_rank0 or "optimizer" in state_dict_local:
+        # If only one has optimizer, log a warning but continue
+        from megatron import print_rank_last
+        print_rank_last(
+            "WARNING: Optimizer found in only one state dict, skipping optimizer merge"
+        )
 
     return state_dict_rank0
 
@@ -296,7 +305,8 @@ def load_checkpoint(model, optimizer, lr_scheduler, load_arg="load"):
     # Load the checkpoint.
     def load_state_dict(checkpoint_name):
         try:
-            state_dict = torch.load(checkpoint_name, map_location="cpu")
+            # PyTorch 2.6+ requires weights_only=False to load checkpoints with argparse.Namespace
+            state_dict = torch.load(checkpoint_name, map_location="cpu", weights_only=False)
         except ModuleNotFoundError:
             from megatron.fp16_deprecated import loss_scaler
 
@@ -308,7 +318,8 @@ def load_checkpoint(model, optimizer, lr_scheduler, load_arg="load"):
             sys.modules["megatron.fp16.loss_scaler"] = sys.modules[
                 "megatron.fp16_deprecated.loss_scaler"
             ]
-            state_dict = torch.load(checkpoint_name, map_location="cpu")
+            # PyTorch 2.6+ requires weights_only=False to load checkpoints with argparse.Namespace
+            state_dict = torch.load(checkpoint_name, map_location="cpu", weights_only=False)
             sys.modules.pop("fp16.loss_scaler", None)
             sys.modules.pop("megatron.fp16.loss_scaler", None)
         return state_dict

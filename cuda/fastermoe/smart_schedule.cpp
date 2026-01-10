@@ -5,15 +5,11 @@
 #include <nccl.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
-// #include <cuda_runtime.h>
-// #include "device_launch_parameters.h"
-// #include "sm_20_atomic_functions.h"
 #include "smart_schedule.h"
 #include "status.h"
 
 #include <vector>
 #include <unordered_map>
-// #include <mpi.h>
 
 
 long pipeline_gran = -1;
@@ -51,19 +47,26 @@ void _reduce_grad(
         torch::Tensor t,
         long root,
         long expert_size,
-        std::vector<bool> shadow_experts) {
+        int idx
+    ) {
     auto smgr = getCudaStreamManager(t.device().index());
     cudaEvent_t evt_stash;
+    ncclComm_t nccl_comm = smgr->ncclcomm;
+    if(idx != -1) {
+        if (smgr->nccl_good[idx] == 0) {
+            std::cerr << "NCCL comm not initialized for idx " << idx << std::endl;
+            return;
+        }
+       nccl_comm = smgr->nccl_comm[idx];
+    }
+    
+
     cudaEventCreate(&evt_stash);
     cudaEventRecord(evt_stash, smgr->torchStream());
     FMOE_SWE(smgr->stream(0), evt_stash);
     cudaEventDestroy(evt_stash); 
     int rank;
-    NCCL_SAFE_CALL(ncclCommUserRank(smgr->ncclcomm, &rank));
-    auto buf = t.new_zeros({expert_size});
-    if (!shadow_experts[rank]) {
-        t = buf;
-    }
+    NCCL_SAFE_CALL(ncclCommUserRank(nccl_comm, &rank));
     auto dtype = getNcclDataType(t.scalar_type());
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16,
             t.scalar_type(), "fmoe_cuda_reduce_grad", ([&] {
@@ -71,7 +74,7 @@ void _reduce_grad(
             NCCL_SAFE_CALL(ncclReduce(buf, buf, expert_size,
                         dtype,
                         ncclSum, root,
-                        smgr->ncclcomm, smgr->stream(0)));
+                        nccl_comm, smgr->stream(0)));
         })
     );
 }
@@ -200,7 +203,7 @@ std::vector<torch::Tensor> _smart_sch_forward(
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16,
             input_buf.scalar_type(), "fmoe_cuda_smart_sch_forward", ([&] {
-        fmoe_cuda_fused_forward_impl( // forward！！！
+        fmoe_cuda_fused_forward_impl( 
             forward_fn,
             stash_fn,
             pop_fn,
@@ -214,7 +217,7 @@ std::vector<torch::Tensor> _smart_sch_forward(
 
             local_expert_count.data_ptr<long>(),
             global_expert_count.data_ptr<long>(),
-            stored_models, // 二维布尔数组
+            stored_models, 
             d_model, num_expert, num_replicas, rank, n_workers, expert_size,
             if_stored,expert_select,
             pipeline_gran, smgr); 

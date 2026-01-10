@@ -158,14 +158,14 @@ void fmoe_cuda_fused_forward_impl(
     }
     for (long step = 0; step < n_groups; ++step) {
         for (long ei = 0; ei < num_expert; ++ei) {
-            GEN_BASE(step); // 计算发送和接收组的基础索引
+            GEN_BASE(step); // 计算收与发的worker编号
             NCCL_SAFE_CALL(ncclGroupStart());
             for (int j = 0; j < pipeline_gran; ++j) {
                 int rank_send = j + to_base;
                 int rank_recv = j + from_base;
-                GEN_IDX(ei);
+                GEN_IDX(ei); // 计算expert地址
                 exchangeWith(input_buf + local_ptr[idx_send] * d_model,
-                        local_expert_count[idx_send] * !stored_models[idx_send][rank], rank_send,//如果idx_send在当前rank上有副本，则不发送token，否则发送
+                        local_expert_count[idx_send] * !stored_models[idx_send][rank], rank_send,
                         global_input_buf + global_ptr[gidx_recv] * d_model,
                         global_expert_count[idx_recv] * !stored_models[idx_self][rank_recv], rank_recv,//idx_self在rankrecv上有副本，
                         d_model, smgr->stream(num_expert), smgr->ncclcomm);
@@ -304,7 +304,7 @@ void fmoe_cuda_fused_backward_impl(
         long num_expert, long rank, long world_size,
         long pipeline_gran, CudaStreamManager* smgr) {
     smgr->syncTorch();
-
+    
     int *local_ptr = new int[num_expert * world_size + 1];
     int *global_ptr = new int[num_expert * world_size + 1];
     int *local_global_ptr = new int[num_expert * world_size + 1]; // local fetched models tracker
@@ -355,10 +355,7 @@ void fmoe_cuda_fused_backward_impl(
                 computeFn(backward_fn, device,
                     grad_out, grad_in,
                     0, n_groups * num_expert + si, offset, micro_batch_size, d_model, smgr);
-                collect_fn(si, i / num_expert, 0, rank);
-            }
-            else{
-                collect_fn(si,i / num_expert, 1, rank);
+                collect_fn(si, i / num_expert, 0, rank, i);
             }
             if (i / num_expert == rank) {
                 cudaEventCreate(evt_reduce + i % num_expert);

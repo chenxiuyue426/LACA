@@ -47,9 +47,30 @@ void CudaStreamManager::sync(int idx) {
 void CudaStreamManager::setup(const int device) {
 #ifdef FMOE_USE_NCCL
     this->ncclgood = 0;
+    // Initialize nccl_good array to 0 (not initialized) for all expert communicators
+    for (int i = 0; i < Number_expert; ++i) {
+        this->nccl_good[i] = 0;
+        this->nccl_comm[i] = NULL;
+    }
 #endif
     this->device = device;
     checkCudaErrors(cudaSetDevice(device));
+    // 确保在重新设置前清理旧资源
+    // 分别检查每个指针，避免在跨机训练时出现无效指针问题
+    if (streams != nullptr) {
+        for (size_t i = 0; i < SMGR_N_STREAMS; ++i) {
+            checkCudaErrors(cudaStreamDestroy(streams[i]));
+        }
+        delete[] streams;
+        streams = nullptr;
+    }
+    if (handles != nullptr) {
+        for (size_t i = 0; i < SMGR_N_STREAMS; ++i) {
+            checkCudaErrors(cublasDestroy(handles[i]));
+        }
+        delete[] handles;
+        handles = nullptr;
+    }
     streams = new cudaStream_t[SMGR_N_STREAMS];
     handles = new cublasHandle_t[SMGR_N_STREAMS];
     for (size_t i = 0; i < SMGR_N_STREAMS; ++i) {
@@ -64,12 +85,26 @@ void CudaStreamManager::setup(const int device) {
 }
 
 void CudaStreamManager::destroy() {
-    for (size_t i = 0; i < SMGR_N_STREAMS; ++i) {
-        checkCudaErrors(cudaStreamDestroy(streams[i]));
-        checkCudaErrors(cublasDestroy(handles[i]));
+    // 防止双重释放：检查指针是否已经被释放
+    if (streams == nullptr && handles == nullptr) {
+        return;
     }
-    delete[] streams;
-    delete[] handles;
+    
+    if (streams != nullptr) {
+        for (size_t i = 0; i < SMGR_N_STREAMS; ++i) {
+            checkCudaErrors(cudaStreamDestroy(streams[i]));
+        }
+        delete[] streams;
+        streams = nullptr;
+    }
+    
+    if (handles != nullptr) {
+        for (size_t i = 0; i < SMGR_N_STREAMS; ++i) {
+            checkCudaErrors(cublasDestroy(handles[i]));
+        }
+        delete[] handles;
+        handles = nullptr;
+    }
 }
 
 std::unordered_map<int, CudaStreamManager*> smgrs;

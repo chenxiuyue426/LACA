@@ -63,7 +63,6 @@ def collect_expert_grads(e, grads, idx):
 def set_grads(e, grads, idx):
     e = e[idx]
     offset = 0
-    print("grads:",grads)
     for n, p in e.named_parameters():
         seg = grads[offset:offset + p.numel()]
         offset += p.numel()

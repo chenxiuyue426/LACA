@@ -1,6 +1,6 @@
 #ifndef CUDA_STREAM_MANAGER_H
 #define CUDA_STREAM_MANAGER_H
-
+#define Number_expert 128
 #include "utils/helper_cuda.h"
 
 #ifdef FMOE_USE_NCCL
@@ -25,10 +25,13 @@ public:
 #ifdef FMOE_USE_NCCL
     char ncclgood;
     ncclComm_t ncclcomm;
+    int nccl_good[Number_expert];
+    ncclComm_t nccl_comm[Number_expert];
 #endif
 
 public:
-    CudaStreamManager(int device_): device(device_), use_default(false) {
+    CudaStreamManager(int device_): device(device_), use_default(false), 
+                                     streams(nullptr), handles(nullptr) {
         this->setup(device);
     }
 

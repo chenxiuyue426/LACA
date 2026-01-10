@@ -154,6 +154,12 @@ class MegatronMLP(FMoETransformerMLP):
             torch.zeros(self.hidden_size, dtype=inp.dtype, device=inp.device),
         )
 
+def print_model_params(model):
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    file = open("gates_data//model_params.txt", "w")
+    file.write(f"Total parameters: {total}\n")
+    file.close()
 
 def fmoefy(
     model,
@@ -216,7 +222,6 @@ def fmoefy(
     else:
         # print(model.language_model)
         assert False, f"megatron_version {megatron_version} not known."
-
+    print_model_params(model)
     reset_gate_hook(num_layers)
-    print(model)
     return model

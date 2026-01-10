@@ -33,6 +33,16 @@ void _ensure_nccl(c10d::ProcessGroup& p, torch::Tensor t);
 void _ensure_nccl(c10d::ProcessGroupNCCL& p, torch::Tensor t);
 #endif  // TORCH_VERSION
 
+#if defined(TORCH_VERSION_MAJOR) && (TORCH_VERSION_MAJOR >= 2)
+void _ensure_nccl_1(c10d::ProcessGroup& p,const std::vector<int> ranks , int idx, torch::Tensor t,int node_rank);
+#else
+void _ensure_nccl_1(c10d::ProcessGroupNCCL& p,const std::vector<int> ranks, int idx, torch::Tensor t,int node_rank) {
+    auto smgr = getCudaStreamManager(t.device().index());
+    if (smgr->nccl_good[idx]) {
+        return;
+    }
+#endif  // TORCH_VERSION
+
 #endif  // FMOE_USE_NCCL
 
 // local_exchange
@@ -105,7 +115,7 @@ void _reduce_grad(
         torch::Tensor t,
         long root,
         long expert_size,
-        std::vector<bool> shadow_experts);
+        int idx);
 
 void _all_reduce_grad(
         torch::Tensor t,
@@ -119,6 +129,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("global_scatter", &_global_scatter, "FastMoE global scatter (CUDA)");
     m.def("global_gather", &_global_gather, "FastMoE global gather (CUDA)");
     m.def("ensure_nccl", &_ensure_nccl, "FastMoE ensure torch nccl comm");
+    m.def("ensure_nccl_1", &_ensure_nccl_1, "FastMoE ensure torch nccl comm");
     m.def("swipe_once", &_swipe_once, "SWIPE balance strategy(CUDA)");
 
     m.def("smart_sch_forward", &_smart_sch_forward, "E2E MoE layer forward with smart scheduling");

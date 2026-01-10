@@ -3,6 +3,7 @@ Supportive modules to conduct distributed training
 """
 import torch
 import torch.nn as nn
+import torch.distributed as dist
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 from .utils import get_torch_default_comm, get_rank_0_in_comm
 
@@ -94,7 +95,11 @@ class DistributedGroupedDataParallel(nn.Module):
                 groups[group_key] = [p]
             else:
                 groups[group_key].append(p)
-        for (dp_comm, _), group in groups.items():
+        # Sort groups by (dp_comm, dtype) to ensure consistent processing order across all ranks
+        # This is critical for multi-node training where different nodes may have different
+        # parameter creation orders, leading to different dict iteration orders
+        sorted_groups = sorted(groups.items(), key=lambda x: (x[0][0], str(x[0][1])))
+        for (dp_comm, _), group in sorted_groups:
             if dp_comm not in self.comms:
                 continue
             comm = self.comms[dp_comm]

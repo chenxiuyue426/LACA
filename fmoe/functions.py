@@ -9,7 +9,9 @@ from torch.autograd import Function
 import fmoe_cuda
 from .utils import get_torch_default_comm
 
-
+import os
+# 使用默认值0，避免单机训练时KeyError
+node_rank = int(os.environ.get("NODE_RANK", "0"))
 _moe_group = None
 
 
@@ -20,6 +22,23 @@ def ensure_comm(t, comm):
     _moe_group = comm
     fmoe_cuda.ensure_nccl(comm, t)
 
+def create_new_comm(select_ranks, com_id, t):
+    """
+    Create a new NCCL communicator for expert parallelism.
+    
+    CRITICAL: ncclCommSplit requires all processes to call it synchronously.
+    We add a barrier here to ensure synchronization across all ranks.
+    """
+    import torch.distributed as dist
+    # CRITICAL FIX: Add barrier to ensure all processes synchronize before creating new communicator
+    # This prevents deadlock when using ncclCommSplit, which requires synchronous calls
+    if dist.is_initialized():
+        dist.barrier()
+    comm = get_torch_default_comm()
+    fmoe_cuda.ensure_nccl_1(comm, select_ranks, com_id, t, node_rank)
+    # Second barrier after creation to ensure all processes complete before continuing
+    if dist.is_initialized():
+        dist.barrier()
 
 def get_moe_group():
     return _moe_group

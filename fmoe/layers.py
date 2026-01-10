@@ -10,9 +10,9 @@ from .functions import prepare_forward, ensure_comm
 from .functions import MOEScatter, MOEGather
 from .functions import AllGather, Slice
 from .gates import NaiveGate
-
+from .SetupThread import rl_infer_worker
 from .fastermoe.config import switch_from_env
-
+from multiprocessing import Process, Queue, Event
 
 def mark_module_parallel_comm(module, comm):
     r"""
@@ -43,9 +43,10 @@ def _fmoe_general_global_forward(inp, gate, expert_fn, num_expert, world_size, *
         fwd_batch_size,
     ) = prepare_forward(gate, num_expert, world_size)
     topk = 1
+    import time
     if len(gate.shape) == 2:
         topk = gate.shape[1]
-
+    t1 = time.time()
     def scatter_func(tensor):
         return MOEScatter.apply(
             tensor,
@@ -83,7 +84,7 @@ if switch_from_env('FMOE_FASTER_SCHEDULE_ENABLE', False):
     fmoe_faster_schedule = True
     from .fastermoe.schedule import _fmoe_general_global_forward
 
-
+nccl_comm_group = None
 class FMoE(nn.Module):
     r"""
     A general moe implementation that supports an arbitrary module as the
@@ -126,7 +127,31 @@ class FMoE(nn.Module):
         self.num_expert = num_expert
         self.d_model = d_model
         self.world_size = world_size
-
+        # Check if RL worker should be enabled (default: enabled for backward compatibility)
+        rl_worker_enabled = os.environ.get('FMOE_RL_WORKER_ENABLE', '1')
+        rl_worker_enabled = rl_worker_enabled in ('1', 'ON', 'on', 'True', 'true')
+        
+        if rl_worker_enabled:
+            self.to_rl_q   = Queue()
+            self.from_rl_q = Queue()
+            self.weight_q  = Queue()
+            self.result_q  = Queue()
+            self.done_event = Event()
+            self.worker = Process(
+                target=rl_infer_worker,
+                args=(self.to_rl_q, self.from_rl_q, self.weight_q,
+                      self.result_q, self.done_event),
+                daemon=True
+            )
+            self.worker.start()
+        else:
+            # RL worker disabled: use Faster Shadow policy instead
+            self.to_rl_q = None
+            self.from_rl_q = None
+            self.weight_q = None
+            self.result_q = None
+            self.done_event = None
+            self.worker = None
         self.slice_group = slice_group
         if mp_group is not None:
             print("[Warning] mp_group is being deprecated")
@@ -148,7 +173,11 @@ class FMoE(nn.Module):
             self.experts_fused = False
         else:
             self.experts_fused = True
-
+        global nccl_comm_group
+        if nccl_comm_group == None:
+            nccl_comm_group = [[i for i in range(num_expert * world_size)]]
+        self.lookup_com = [-1 for _ in range(num_expert * world_size)]
+        self.shadow_expert = [False for _ in range(num_expert * world_size)]
         self.gate = gate(d_model, num_expert, world_size, top_k)
         self.gate_hook = gate_hook
         self.mask = mask
@@ -242,11 +271,13 @@ class FMoE(nn.Module):
             mask = self.mask.view(-1)
             moe_inp = tree.map_structure(delete_mask_func, moe_inp)
             gate_top_k_idx = gate_top_k_idx[mask == 0, :]
-
-        fwd,self.stored_models = _fmoe_general_global_forward(
+        
+        global nccl_comm_group
+        
+        fwd,self.stored_models,nccl_comm_group,self.lookup_com,self.shadow_expert = _fmoe_general_global_forward(
             moe_inp, gate_top_k_idx, self.expert_fn_single if fmoe_faster_schedule else self.expert_fn,
             self.num_expert, self.world_size,
-            self.experts,self.stored_models
+            self.experts,self.stored_models,nccl_comm_group,self.lookup_com,self.shadow_expert,self.to_rl_q, self.from_rl_q
         )
         # recover deleted tensors
         if self.mask is not None and self.mask_dict is not None:
