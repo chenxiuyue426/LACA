@@ -1,0 +1,12 @@
+# ninja log v5
+4	2439	1767866290565736431	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/stream_manager.o	d92f78afe415b461
+1	18790	1767866306897735473	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/fastermoe/smart_schedule.o	b9ee548112983c2a
+1	19452	1767866307561735441	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/fmoe_cuda.o	f0821e98119a670a
+2	20025	1767866308133735416	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/global_exchange.o	e1e08c2bb072f5
+3	49136	1767866337217734667	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/local_exchange.o	a7d4fc596dfbb20
+0	49450	1767866337533734665	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/balancing.o	be0d30b07805fdb1
+3	50783	1767866338861734658	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/parallel_linear.o	9a9364a19ce2d5de
+65	19202	1767871274231832140	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/global_exchange.o	e1e08c2bb072f5
+62	18989	1767871337720789365	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/global_exchange.o	e1e08c2bb072f5
+63	2272	1767872349822633691	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/stream_manager.o	d92f78afe415b461
+62	18408	1767872365942749442	/root/workspace/fastmoe-RLopt/build/temp.linux-x86_64-cpython-310/cuda/global_exchange.o	e1e08c2bb072f5

@@ -457,7 +457,7 @@ class GPU_Encoder(nn.Module):
         GPU编码器 - 改进版：分离处理基础特征和embedding
         
         Args:
-            gpu_feature_dim: 完整GPU特征维度（base_features + embedding_dim = 8 + 48 = 56）
+            gpu_feature_dim: 完整GPU特征维度（base_features + embedding_dim = 8 + 256 = 264，与预训练脚本的hidden_size=256保持一致）
                             注意：虽然接收总维度，但会内部分离处理
             hidden_dim: 隐藏层维度
             output_dim: 输出维度
@@ -482,16 +482,16 @@ class GPU_Encoder(nn.Module):
         topk_use_attention = topk_use_attention if topk_use_attention is not None else getattr(configs, 'gnn_topk_use_attention', False)
         
         # Extract dimensions from configs
-        # gpu_feature_dim传入的是total (60或61)，但我们需要分离处理
+        # gpu_feature_dim传入的是total (264或265，如果有node_type marker)，但我们需要分离处理
         # Note: update_nodes may have an extra dimension for node_type marker (0=current, 1=potential)
         self.base_feature_dim = getattr(configs, 'gpu_feature_dim', 8)
-        self.embedding_dim = getattr(configs, 'rnn_hidden_dim', 48)
+        self.embedding_dim = getattr(configs, 'rnn_hidden_dim', 256)  # 与预训练脚本的hidden_size=256保持一致
         self.has_node_type_marker = True  # Flag to indicate if node_type marker is present
         
         # Expected base dimensions (without node_type marker)
-        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 60
+        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 8 + 256 = 264（与预训练脚本的hidden_size=256保持一致）
         
-        # If gpu_feature_dim includes node_type marker, it will be 61
+        # If gpu_feature_dim includes node_type marker, it will be 265
         # We'll handle this in forward by checking the actual dimension
         
         # Separate GNN for base features only
@@ -515,12 +515,13 @@ class GPU_Encoder(nn.Module):
             topk_use_attention=topk_use_attention
         )
         
-        # Embedding processor: lightweight MLP to process aggregated embedding
-        # This allows GNN to learn how to use embedding information
+        # Embedding processor: 渐进式压缩以充分利用256维embedding信息
+        # 方案A：256→128→64（逐步压缩，保留更多信息）
+        # 这比直接256→64压缩能更好地利用预训练的LSTM embedding
         self.embedding_processor = nn.Sequential(
-            nn.Linear(self.embedding_dim, hidden_dim),
+            nn.Linear(self.embedding_dim, hidden_dim * 2),  # 256 → 128（如果hidden_dim=64）
             nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim)
+            nn.Linear(hidden_dim * 2, hidden_dim)  # 128 → 64
         )
         
         # Fusion layer: learnable combination of base features and embedding
@@ -547,8 +548,8 @@ class GPU_Encoder(nn.Module):
         batch_size, n_nodes, total_dim = gpu_nodes.shape
         
         # Check if node_type marker is present (last dimension)
-        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 60
-        has_type_marker = (total_dim == expected_base_dim + 1)
+        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 8 + 256 = 264（与预训练脚本的hidden_size=256保持一致）
+        has_type_marker = (total_dim == expected_base_dim + 1)  # 265 if node_type marker present
         
         if total_dim < expected_base_dim:
             raise RuntimeError(
@@ -565,7 +566,7 @@ class GPU_Encoder(nn.Module):
         
         # Separate base features and embedding
         base_features = gpu_nodes[:, :, :self.base_feature_dim]  # [batch, n_nodes, 8]
-        aggregated_embedding = gpu_nodes[:, :, self.base_feature_dim:self.base_feature_dim + self.embedding_dim]  # [batch, n_nodes, 48]
+        aggregated_embedding = gpu_nodes[:, :, self.base_feature_dim:self.base_feature_dim + self.embedding_dim]  # [batch, n_nodes, 256]（与预训练脚本一致）
         
         # Use node_type marker to condition processing (if available)
         # This allows GNN to distinguish between current state (type=0) and potential state (type=1) nodes
@@ -651,7 +652,7 @@ class EXPERT_ACTOR(nn.Module):
                  hidden_dim, 
                  num_layers, 
                  old_policy,
-                 rnn_num_layers = 5,
+                 rnn_num_layers = None,  # 从configs获取，默认None表示使用配置值
                  gpu_load_dim = 4,  # Dimension for GPU load summary (compute, comm, replica, queue)
                  *args,
                  **kwargs):
@@ -665,7 +666,12 @@ class EXPERT_ACTOR(nn.Module):
         input_dim = expert_feature_dim
         self.output_dim = 1
         self.rnn_hidden_dim = rnn_hidden_dim
-        self.rnn_num_layers = rnn_num_layers
+        self.hidden_dim = hidden_dim  # 保存hidden_dim以便在forward中使用
+        # 从configs获取rnn_num_layers，如果没有传入且configs中也没有，则使用默认值4
+        if rnn_num_layers is None:
+            self.rnn_num_layers = getattr(configs, 'rnn_num_layers', 4)
+        else:
+            self.rnn_num_layers = rnn_num_layers
         self.gpu_load_dim = gpu_load_dim
         
         # Layer Normalization for feature stabilization (解决特征值尺度差异问题)
@@ -678,9 +684,10 @@ class EXPERT_ACTOR(nn.Module):
             self.feature_layer_norm = None
         
         # RNN for processing expert features
+        # 使用self.rnn_num_layers（已从configs获取或使用默认值4）
         self.rnn = nn.LSTM(input_size=expert_feature_dim, 
                           hidden_size=rnn_hidden_dim, 
-                          num_layers=rnn_num_layers, 
+                          num_layers=self.rnn_num_layers,  # 从configs获取，默认4（与预训练脚本的num_layers=4保持一致）
                           batch_first=True)
         self.proj = nn.Linear(rnn_hidden_dim, expert_feature_dim)
         nn.init.xavier_uniform_(self.proj.weight)
@@ -699,6 +706,14 @@ class EXPERT_ACTOR(nn.Module):
         combined_dim = expert_feature_dim + hidden_dim // 2
         self.mlp = MLPbm(combined_dim, hidden_dim, 1, num_layers)
         
+        # 缓存expert_feature_scales（避免每次forward都创建tensor）
+        default_expert_scales = [1e3, 1, 1e2, 1e6, 1e3, 1, 1e3, 1]
+        config_scales = getattr(configs, 'expert_feature_scales', None)
+        if config_scales is not None and len(config_scales) >= 8:
+            self.register_buffer('expert_scales_base', torch.tensor(config_scales[:8]))
+        else:
+            self.register_buffer('expert_scales_base', torch.tensor(default_expert_scales))
+        
         for param in self.rnn.parameters():
             param.data = param.data.contiguous()
         self.rnn.flatten_parameters()
@@ -713,20 +728,12 @@ class EXPERT_ACTOR(nn.Module):
         # [0]: 当前负载 (0~1e6), [1]: 副本数 (0~8), [2]: 需要传输的令牌数 (0~1e5)
         # [3]: 负载方差 (0~1e6), [4]: 负载趋势 (-1e3~1e3), [5]: 副本利用率 (0~1)
         # [6]: 负载不均衡度 (-1e3~1e3), [7]: 预留特征
-        # 从配置中获取归一化系数（如果配置了），否则使用默认值
-        default_expert_scales = [1e3, 1, 1e2, 1e6, 1e3, 1, 1e3, 1]
-        config_scales = getattr(configs, 'expert_feature_scales', None)
-        if config_scales is not None and len(config_scales) >= 8:
-            expert_scales = torch.tensor(config_scales[:8], device=ep_nodes.device, dtype=ep_nodes.dtype)
-        else:
-            expert_scales = torch.tensor(default_expert_scales, device=ep_nodes.device, dtype=ep_nodes.dtype)
-        
+        # 使用缓存的scales（在__init__中已注册为buffer）
+        expert_scales = self.expert_scales_base.to(device=ep_nodes.device, dtype=ep_nodes.dtype)
         # 确保scales长度匹配特征维度（处理维度不匹配的情况）
-        if len(expert_scales) < feature_dim:
-            # 如果特征维度大于8，使用最后一个scale值填充
-            scales = torch.cat([expert_scales, expert_scales[-1].repeat(feature_dim - len(expert_scales))])
-        elif len(expert_scales) > feature_dim:
-            # 如果特征维度小于8，截取前feature_dim个
+        if expert_scales.shape[0] < feature_dim:
+            scales = torch.cat([expert_scales, expert_scales[-1].repeat(feature_dim - expert_scales.shape[0])])
+        elif expert_scales.shape[0] > feature_dim:
             scales = expert_scales[:feature_dim]
         else:
             scales = expert_scales
@@ -735,11 +742,6 @@ class EXPERT_ACTOR(nn.Module):
         scales_safe = scales + 1e-8
         ep_nodes = ep_nodes / scales_safe
         
-        # 可选：特征范围检查（用于调试）
-        # 归一化后的特征应该在合理范围内（-10~10），超出范围可能是异常值
-        if torch.any(torch.abs(ep_nodes) > 10):
-            # 记录但不中断训练（仅用于调试）
-            pass
         
         # Layer Normalization：进一步稳定特征值尺度差异
         # 在输入RNN前应用LayerNorm，确保所有特征维度在相同的分布范围内
@@ -780,29 +782,33 @@ class EXPERT_ACTOR(nn.Module):
         output = F.normalize(output, p=2, dim=2)
         
         # Incorporate GPU load information if available
-        if gpu_load_summary is not None:
-            # gpu_load_summary: [batch_size, gpu_load_dim] - summary of current GPU load
-            # Process GPU load summary
-            gpu_load_embedding = self.gpu_load_processor(gpu_load_summary)  # [batch_size, hidden_dim // 2]
-            # Expand to match expert dimension: [batch_size, num_expert, hidden_dim // 2]
-            # Use repeat instead of expand to avoid view operations
-            gpu_load_embedding = gpu_load_embedding.unsqueeze(1).repeat(1, num_expert, 1)
-            # Concatenate expert features with GPU load context
-            output_with_load = torch.cat([output, gpu_load_embedding], dim=-1)  # [batch_size, num_expert, expert_feature_dim + hidden_dim // 2]
-        else:
-            # Fallback: use only expert features (backward compatibility)
-            output_with_load = output
+        # 改进：即使gpu_load_summary为None，也通过gpu_load_processor处理零值
+        # 这样模型可以学习如何处理"缺失信息"，而不是直接使用零embedding
+        if gpu_load_summary is None:
+            # 创建零值的gpu_load_summary，让gpu_load_processor学习处理缺失信息
+            batch_size = output.shape[0]
+            gpu_load_summary = torch.zeros(batch_size, self.gpu_load_dim, 
+                                          device=output.device, dtype=output.dtype)
+        
+        # Process GPU load summary (无论是否为None，都通过processor处理)
+        # gpu_load_summary: [batch_size, gpu_load_dim] - summary of current GPU load
+        gpu_load_embedding = self.gpu_load_processor(gpu_load_summary)  # [batch_size, hidden_dim // 2]
+        # Expand to match expert dimension: [batch_size, num_expert, hidden_dim // 2]
+        # Use repeat instead of expand to avoid view operations
+        num_expert = output.shape[1]
+        gpu_load_embedding = gpu_load_embedding.unsqueeze(1).repeat(1, num_expert, 1)
+        # Concatenate expert features with GPU load context
+        output_with_load = torch.cat([output, gpu_load_embedding], dim=-1)  # [batch_size, num_expert, expert_feature_dim + hidden_dim // 2]
         
         action_scores = self.mlp(output_with_load).squeeze(-1)
-        action_probs = F.softmax(action_scores,dim=1)
+        action_probs = F.softmax(action_scores, dim=1)
         dist = torch.distributions.Categorical(action_probs)
-        import random
-        random_number = random.random()
-        if random_number <= configs.epsilon:
+        # 使用torch.rand替代random.random，避免import开销，且自动在正确device上
+        if configs.epsilon > 0 and torch.rand(1, device=action_probs.device).item() <= configs.epsilon:
             expert_chosen = dist.sample()
         else:
-            expert_chosen = torch.argmax(action_probs,dim = 1)
-        return dist.log_prob(expert_chosen),expert_chosen,action_probs,hidden_state,rnn_output
+            expert_chosen = torch.argmax(action_probs, dim=1)
+        return dist.log_prob(expert_chosen), expert_chosen, action_probs, hidden_state, rnn_output
 
 
 class GPU_ACTOR(nn.Module):
@@ -822,10 +828,18 @@ class GPU_ACTOR(nn.Module):
 
         self.old_policy = old_policy
         self.expert_confidence_dim = expert_confidence_dim
+        
+        # 缓存gpu_base_feature_scales（避免每次forward都创建tensor）
+        default_gpu_base_scales = [2e4, 1e4, 1, 1e3, 1, 1, 1, 1]
+        config_gpu_scales = getattr(configs, 'gpu_base_feature_scales', None)
+        if config_gpu_scales is not None and len(config_gpu_scales) >= 8:
+            self.register_buffer('gpu_base_scales_base', torch.tensor(config_gpu_scales[:8]))
+        else:
+            self.register_buffer('gpu_base_scales_base', torch.tensor(default_gpu_base_scales))
 
         # Layer Normalization for feature stabilization (解决特征值尺度差异问题)
         # 在输入GNN前对完整特征（基础特征+embedding）进行LayerNorm，进一步稳定不同尺度的特征
-        # 注意：gpu_feature_dim是完整维度（8维基础 + 48维embedding = 56维）
+        # 注意：gpu_feature_dim是完整维度（8维基础 + 256维embedding = 264维，与预训练脚本的hidden_size=256保持一致）
         use_layer_norm = getattr(configs, 'use_feature_layer_norm', True)
         layer_norm_eps = getattr(configs, 'feature_layer_norm_eps', 1e-5)
         if use_layer_norm:
@@ -837,8 +851,8 @@ class GPU_ACTOR(nn.Module):
         # gpu encoder
         
         # GPU_Encoder can handle gpu_feature_dim with or without node_type marker
-        # If update_nodes includes node_type marker (61 dim), GPU_Encoder will automatically detect and use it
-        # gpu_feature_dim here is base dimension (60), but forward() can handle 61-dim input
+        # If update_nodes includes node_type marker (265 dim), GPU_Encoder will automatically detect and use it
+        # gpu_feature_dim here is full dimension (264 = 8 base + 256 embedding), forward() can handle 265-dim input with node_type marker
         self.gp_encoder = GPU_Encoder( gpu_feature_dim = gpu_feature_dim, hidden_dim = hidden_dim,
                                        output_dim = gpu_output_dim, num_layers = num_layers,
                                          num_mlp_layers = num_encoder_layers,k = k)
@@ -860,27 +874,21 @@ class GPU_ACTOR(nn.Module):
         
     def forward(self, gp_nodes,  gp_links, old_policy, expert_confidence=None):
         # Use the device of the input tensor instead of configs.device to avoid device mismatch
-        # 优化后：GPU基础特征8维 + embedding 48维 = 56维
+        # 优化后：GPU基础特征8维 + embedding 256维 = 264维（与预训练脚本的hidden_size=256保持一致）
         # 基础特征[0-7]: 计算比率, 通信比率, 副本数, 队列长度, 缓存命中率, 负载变化率, 预留1, 预留2
-        # Embedding[8:56]: 48维expert embedding（通常已归一化，使用较小scale）
-        # 从配置中获取归一化系数（如果配置了），否则使用默认值
-        default_gpu_base_scales = [1e3, 1e2, 1, 1e3, 1, 1, 1, 1]
-        config_gpu_scales = getattr(configs, 'gpu_base_feature_scales', None)
-        if config_gpu_scales is not None and len(config_gpu_scales) >= 8:
-            gpu_base_scales = torch.tensor(config_gpu_scales[:8], device=gp_nodes.device, dtype=gp_nodes.dtype)
-        else:
-            gpu_base_scales = torch.tensor(default_gpu_base_scales, device=gp_nodes.device, dtype=gp_nodes.dtype)
-        
+        # Embedding[8:264]: 256维expert embedding（通过LSTM学习，与预训练脚本保持一致）
+        # 使用缓存的gpu_base_scales（在__init__中已注册为buffer）
+        gpu_base_scales = self.gpu_base_scales_base.to(device=gp_nodes.device, dtype=gp_nodes.dtype)
         num_cols = gp_nodes.shape[-1]
         
         # Embedding维度（8维之后）使用较小的scale（通常embedding已经经过RNN归一化）
         # Embedding通常已经在[-1, 1]或[0, 1]范围，使用scale=1.0保持原值
         embedding_scale = getattr(configs, 'gpu_embedding_scale', 1.0)
         
-        if num_cols > len(gpu_base_scales):
+        if num_cols > gpu_base_scales.shape[0]:
             # 有embedding维度，拼接embedding scales
             embedding_scales = torch.full(
-                (num_cols - len(gpu_base_scales),), 
+                (num_cols - gpu_base_scales.shape[0],), 
                 embedding_scale, 
                 device=gp_nodes.device, 
                 dtype=gp_nodes.dtype
@@ -894,27 +902,22 @@ class GPU_ACTOR(nn.Module):
         scales_safe = scales + 1e-8
         gp_nodes = gp_nodes / scales_safe
         
-        # 可选：特征范围检查（用于调试）
-        # 归一化后的特征应该在合理范围内（-10~10），超出范围可能是异常值
-        if torch.any(torch.abs(gp_nodes) > 10):
-            # 记录但不中断训练（仅用于调试）
-            pass
         
         # Layer Normalization：进一步稳定特征值尺度差异
         # 在输入GNN前应用LayerNorm，确保所有特征维度在相同的分布范围内
         if self.base_feature_layer_norm is not None:
             batch_size, n_nodes, feature_dim = gp_nodes.shape
-            # Check if gp_nodes contains node_type marker (57 dim = 56 features + 1 marker)
-            # base_feature_layer_norm expects 56 dim (8 base + 48 embedding), not 57
-            expected_feature_dim = self.base_feature_layer_norm.normalized_shape[0]  # Should be 56
-            has_type_marker = (feature_dim == expected_feature_dim + 1)
+            # Check if gp_nodes contains node_type marker (265 dim = 264 features + 1 marker)
+            # base_feature_layer_norm expects 264 dim (8 base + 256 embedding), not 265
+            expected_feature_dim = self.base_feature_layer_norm.normalized_shape[0]  # Should be 264 (8 + 256)
+            has_type_marker = (feature_dim == expected_feature_dim + 1)  # 265 if node_type marker present
             
             if has_type_marker:
                 # Separate node_type marker from features
                 node_type = gp_nodes[:, :, -1:]  # [batch, n_nodes, 1]
-                gp_features = gp_nodes[:, :, :-1]  # [batch, n_nodes, 56]
+                gp_features = gp_nodes[:, :, :-1]  # [batch, n_nodes, 264] (8 base + 256 embedding)
             else:
-                gp_features = gp_nodes  # [batch, n_nodes, 56]
+                gp_features = gp_nodes  # [batch, n_nodes, 264] (8 base + 256 embedding)
             
             # Reshape for LayerNorm: (batch_size * n_nodes, feature_dim)
             gp_features_flat = gp_features.view(batch_size * n_nodes, expected_feature_dim)
@@ -930,65 +933,43 @@ class GPU_ACTOR(nn.Module):
             if has_type_marker:
                 # Ensure node_type has the same dtype as gp_features
                 node_type = node_type.to(dtype=gp_features.dtype)
-                gp_nodes = torch.cat([gp_features, node_type], dim=-1)  # [batch, n_nodes, 57]
+                gp_nodes = torch.cat([gp_features, node_type], dim=-1)  # [batch, n_nodes, 265] (264 features + 1 node_type marker)
             else:
-                gp_nodes = gp_features  # [batch, n_nodes, 56]
+                gp_nodes = gp_features  # [batch, n_nodes, 264] (8 base + 256 embedding)
         
         # print(gp_nodes[0])
         h_gp_node, h_gp_global = self.gp_encoder(gp_nodes, gp_links)
         
         # Incorporate expert selection confidence if available
+        # 优化：简化处理，去掉double numpy conversion（减少CPU↔GPU转换开销）
         if expert_confidence is not None:
             # expert_confidence: [batch_size, 1] - confidence score for selected expert
-            # ULTIMATE FIX: Double numpy conversion to ensure complete isolation
-            # First conversion: break gradient connection
-            expert_confidence_np1 = expert_confidence.detach().cpu().numpy().copy()
-            expert_confidence_intermediate = torch.from_numpy(expert_confidence_np1).to(
-                device=expert_confidence.device, dtype=expert_confidence.dtype
-            )
-            expert_confidence_intermediate.requires_grad_(False)
-            # Second conversion: break any remaining connections
-            expert_confidence_np2 = expert_confidence_intermediate.detach().cpu().numpy().copy()
-            expert_confidence_detached = torch.from_numpy(expert_confidence_np2).to(
-                device=expert_confidence.device, dtype=expert_confidence.dtype
-            )
-            expert_confidence_detached.requires_grad_(False)
-            del expert_confidence_intermediate, expert_confidence_np1, expert_confidence_np2
-            
+            # 直接detach + clone，避免不必要的numpy转换
+            expert_confidence = expert_confidence.detach().clone().requires_grad_(False)
             # Process expert confidence
-            expert_conf_embedding = self.expert_confidence_processor(expert_confidence_detached)  # [batch_size, hidden_dim // 2]
-            # Clone embedding to avoid any view operations
-            expert_conf_embedding = expert_conf_embedding.clone()
-            
+            expert_conf_embedding = self.expert_confidence_processor(expert_confidence)  # [batch_size, hidden_dim // 2]
             # Expand to match GPU node dimension: [batch_size, n_g, hidden_dim // 2]
             n_g = h_gp_node.shape[1]
-            # Use explicit reshape (creates new tensor) + repeat
             batch_size = expert_conf_embedding.shape[0]
-            hidden_dim_half = expert_conf_embedding.shape[1]
-            expert_conf_embedding_reshaped = expert_conf_embedding.view(batch_size, 1, hidden_dim_half).clone()  # [batch_size, 1, hidden_dim // 2]
-            expert_conf_embedding_expanded = expert_conf_embedding_reshaped.repeat(1, n_g, 1)  # [batch_size, n_g, hidden_dim // 2]
-            
+            expert_conf_embedding_expanded = expert_conf_embedding.unsqueeze(1).repeat(1, n_g, 1)  # [batch_size, n_g, hidden_dim // 2]
             # Concatenate GPU embeddings with expert confidence
             h_gp_node_with_conf = torch.cat([h_gp_node, expert_conf_embedding_expanded], dim=-1)  # [batch_size, n_g, gpu_output_dim + hidden_dim // 2]
-            
-            # Also add to global embedding - use explicit computation to avoid view
-            expert_conf_global_mean = expert_conf_embedding.mean(dim=0)  # [hidden_dim // 2]
-            expert_conf_global = expert_conf_global_mean.unsqueeze(0).repeat(batch_size, 1)  # [batch_size, hidden_dim // 2]
+            # Add to global embedding: use original embedding (before expansion) to compute global mean
+            # expert_conf_embedding is [batch_size, hidden_dim // 2], mean(dim=0) gives [hidden_dim // 2]
+            expert_conf_global = expert_conf_embedding.mean(dim=0).unsqueeze(0).repeat(batch_size, 1)  # [batch_size, hidden_dim // 2]
             h_gp_global_with_conf = torch.cat([h_gp_global, expert_conf_global], dim=-1)  # [batch_size, gpu_output_dim + hidden_dim // 2]
         else:
-            # Fallback: use only GPU embeddings (backward compatibility)
             h_gp_node_with_conf = h_gp_node
             h_gp_global_with_conf = h_gp_global
         
         gp_probs = self.gp_decoder(h_gp_node_with_conf, h_gp_global_with_conf, old_policy)
         distribution = torch.distributions.Categorical(gp_probs)
-        import random
-        number = random.random()
-        if number <= configs.epsilon:
+        # 使用torch.rand替代random.random，避免import开销，且自动在正确device上
+        if configs.epsilon > 0 and torch.rand(1, device=gp_probs.device).item() <= configs.epsilon:
             gp_index = distribution.sample()
         else:
             gp_index = torch.argmax(gp_probs, dim=1)
-        return  distribution.log_prob(gp_index) , gp_index, gp_probs
+        return distribution.log_prob(gp_index), gp_index, gp_probs
 
         
 
@@ -1066,8 +1047,8 @@ class PPO:
         # GPU policy (actor)
         # Fix: gpu_feature_dim should include embedding dimension
         # gpu_nodes shape is (batch_size, n_g, gpu_feature_dim + rnn_hidden_dim)
-        # where gpu_feature_dim=8 (base features) and rnn_hidden_dim=48 (embedding)
-        actual_gpu_feature_dim = configs.gpu_feature_dim + configs.rnn_hidden_dim
+        # where gpu_feature_dim=8 (base features) and rnn_hidden_dim=256 (LSTM embedding，与预训练脚本的hidden_size=256和num_layers=4保持一致)
+        actual_gpu_feature_dim = configs.gpu_feature_dim + configs.rnn_hidden_dim  # 8 + 256 = 264
         self.gpu_policy = GPU_ACTOR(
             gpu_feature_dim=actual_gpu_feature_dim,
             hidden_dim=hidden_dim,
@@ -1216,6 +1197,9 @@ class PPO:
         from torch.distributions.categorical import Categorical
         
         device = torch.device(configs.device)
+        # CRITICAL: Ensure we're using the correct device in update function
+        if device.type == "cuda":
+            torch.cuda.set_device(device.index)
         
         self.expert_policy.train()
         self.gpu_policy.train()
@@ -1228,31 +1212,17 @@ class PPO:
         
         # Get dimensions from memory structure
         # memories.env_rewards[0] should be [data_batch_size, seq_len]
-        # DEBUG: Print actual structure
-        print(f"[DEBUG] memories.env_rewards[0] type: {type(memories.env_rewards[0])}")
         if isinstance(memories.env_rewards[0], torch.Tensor):
-            print(f"[DEBUG] memories.env_rewards[0] shape: {memories.env_rewards[0].shape}")
             b_size = memories.env_rewards[0].shape[0]
             seq_len = memories.env_rewards[0].shape[1]
-            print(f"[DEBUG] Computed b_size={b_size}, seq_len={seq_len}")
         else:
             b_size = len(memories.env_rewards[0])
-            print(f"[DEBUG] memories.env_rewards[0] is list/array, length: {b_size}")
             # For tensor, use shape; for list/array, use len
             first_item = memories.env_rewards[0][0]
-            print(f"[DEBUG] first_item type: {type(first_item)}, shape/dim: {first_item.shape if isinstance(first_item, torch.Tensor) else len(first_item) if hasattr(first_item, '__len__') else 'N/A'}")
             if isinstance(first_item, torch.Tensor):
                 seq_len = first_item.shape[0] if first_item.dim() > 0 else 1
             else:
                 seq_len = len(first_item)
-            print(f"[DEBUG] Computed b_size={b_size}, seq_len={seq_len}")
-        
-        # DEBUG: Check expert_node_fea and gpu_node_fea structure
-        print(f"[DEBUG] memories.expert_node_fea type: {type(memories.expert_node_fea)}, length: {len(memories.expert_node_fea)}")
-        if len(memories.expert_node_fea) > 0:
-            print(f"[DEBUG] memories.expert_node_fea[0] type: {type(memories.expert_node_fea[0])}")
-            if hasattr(memories.expert_node_fea[0], '__len__'):
-                print(f"[DEBUG] memories.expert_node_fea[0] length/shape: {len(memories.expert_node_fea[0]) if isinstance(memories.expert_node_fea[0], (list, tuple)) else memories.expert_node_fea[0].shape if hasattr(memories.expert_node_fea[0], 'shape') else 'N/A'}")
         
         # CRITICAL FIX: Move GAE computation INSIDE k_epochs loop to avoid version conflicts
         # Problem: Values and advantages computed outside the loop are used inside the loop
@@ -1270,13 +1240,10 @@ class PPO:
             # Extract rewards and dones from memory
             # memories.env_rewards[0] should be [data_batch_size, seq_len]
             # After permute(1, 0): [seq_len, data_batch_size] -> [data_batch_size, seq_len]
-            print(f"[DEBUG] Processing i={i}/{b_size}")
             if isinstance(memories.env_rewards[0], torch.Tensor):
                 # Direct indexing from tensor: [data_batch_size, seq_len][i] -> [seq_len]
                 rewards_raw = memories.env_rewards[0][i]
-                print(f"[DEBUG] rewards_raw shape after memories.env_rewards[0][{i}]: {rewards_raw.shape}")
                 rewards = rewards_raw.clone().detach().float().to(device)
-                print(f"[DEBUG] rewards shape after clone: {rewards.shape}, expected seq_len={seq_len}")
             else:
                 # List of arrays/tensors
                 rewards_data = memories.env_rewards[0][i]
@@ -1306,33 +1273,24 @@ class PPO:
                                f"i={i}, b_size={b_size}, seq_len={seq_len}")
             elif rewards.dim() == 1:
                 # Already 1D, check if length matches
-                print(f"[DEBUG] rewards is 1D, shape={rewards.shape}, expected seq_len={seq_len}")
                 if rewards.shape[0] != seq_len:
-                    print(f"[DEBUG] Shape mismatch! rewards.shape[0]={rewards.shape[0]}, seq_len={seq_len}")
                     # If shape is [1] but seq_len is larger, there might be a dimension swap issue
                     if rewards.shape[0] == 1 and seq_len > 1:
-                        print(f"[DEBUG] Detected shape [1] but seq_len={seq_len}, trying to fix...")
                         # This might happen if the tensor structure is wrong
                         # Try different access patterns based on actual tensor shape
                         if isinstance(memories.env_rewards[0], torch.Tensor):
                             tensor_shape = memories.env_rewards[0].shape
-                            print(f"[DEBUG] memories.env_rewards[0] actual shape: {tensor_shape}")
-                            print(f"[DEBUG] Expected: b_size={b_size}, seq_len={seq_len}")
                             # Check actual tensor shape and use appropriate indexing
                             if tensor_shape[0] == seq_len and tensor_shape[1] == b_size:
                                 # Shape is [seq_len, b_size], need to access column i
-                                print(f"[DEBUG] Using column access: memories.env_rewards[0][:, {i}]")
                                 rewards = memories.env_rewards[0][:, i].clone().detach().float().to(device)
                             elif tensor_shape[0] == b_size and tensor_shape[1] == seq_len:
                                 # Shape is [b_size, seq_len], need to access row i
-                                print(f"[DEBUG] Using row access: memories.env_rewards[0][{i}, :]")
                                 rewards = memories.env_rewards[0][i, :].clone().detach().float().to(device)
                             else:
                                 # Unexpected shape, try transposing
-                                print(f"[DEBUG] Unexpected shape, trying transpose")
                                 rewards = memories.env_rewards[0].T[i].clone().detach().float().to(device)
                             
-                            print(f"[DEBUG] After correction, rewards.shape={rewards.shape}")
                             # Final check
                             if rewards.shape[0] != seq_len:
                                 raise ValueError(f"rewards shape mismatch after correction: expected {seq_len}, got {rewards.shape}. "
@@ -1396,7 +1354,6 @@ class PPO:
             # Each element is [actual_data_batch_size, n_e, expert_feature_dim]
             # We need to extract the i-th batch element from each timestep
             expert_node_fea_list = memories.expert_node_fea  # List of length seq_len
-            print(f"[DEBUG] expert_node_fea_list (memories.expert_node_fea) type: {type(expert_node_fea_list)}, length: {len(expert_node_fea_list)}")
             
             # Extract the i-th batch element from each timestep
             expert_nodes_per_timestep = []
@@ -1416,7 +1373,10 @@ class PPO:
             # CRITICAL: Ensure expert_nodes_t is completely independent and contiguous
             # torch.stack may create views, so we clone and make contiguous to ensure independence
             if len(expert_nodes_per_timestep) > 0:
-                expert_nodes_t = torch.stack([torch.Tensor(x) for x in expert_nodes_per_timestep], dim=0).to(device)  # [seq_len, n_e, expert_feature_dim]
+                # CRITICAL: Ensure device is set before creating tensors
+                if device.type == "cuda":
+                    torch.cuda.set_device(device.index)
+                expert_nodes_t = torch.stack([torch.from_numpy(np.array(x)) for x in expert_nodes_per_timestep], dim=0).to(device=device, dtype=torch.float32)  # [seq_len, n_e, expert_feature_dim]
                 # CRITICAL: Clone and make contiguous to break any view relationships
                 expert_nodes_t = expert_nodes_t.clone().contiguous()
             else:
@@ -1424,7 +1384,6 @@ class PPO:
             
             # Same for GPU features
             gpu_node_fea_list = memories.gpu_node_fea  # List of length seq_len
-            print(f"[DEBUG] gpu_node_fea_list (memories.gpu_node_fea) type: {type(gpu_node_fea_list)}, length: {len(gpu_node_fea_list)}")
             
             # Extract the i-th batch element from each timestep
             gpu_nodes_per_timestep = []
@@ -1444,22 +1403,20 @@ class PPO:
             # CRITICAL: Ensure gpu_nodes_t is completely independent and contiguous
             # torch.stack may create views, so we clone and make contiguous to ensure independence
             if len(gpu_nodes_per_timestep) > 0:
-                gpu_nodes_t = torch.stack([torch.Tensor(x) for x in gpu_nodes_per_timestep], dim=0).to(device)  # [seq_len, n_g, ...]
+                # CRITICAL: Ensure device is set before creating tensors
+                if device.type == "cuda":
+                    torch.cuda.set_device(device.index)
+                gpu_nodes_t = torch.stack([torch.from_numpy(np.array(x)) for x in gpu_nodes_per_timestep], dim=0).to(device=device, dtype=torch.float32)  # [seq_len, n_g, ...]
                 # CRITICAL: Clone and make contiguous to break any view relationships
                 gpu_nodes_t = gpu_nodes_t.clone().contiguous()
             else:
                 raise ValueError(f"No GPU node features found for batch {i}")
-            
-            # DEBUG: Print shapes of input features
-            print(f"[DEBUG] expert_nodes_t shape after stacking: {expert_nodes_t.shape}, expected [seq_len={seq_len}, n_e, expert_feature_dim]")
-            print(f"[DEBUG] gpu_nodes_t shape after stacking: {gpu_nodes_t.shape}, expected [seq_len={seq_len}, n_g, gpu_feature_dim+embedding_dim]")
             
             # Expert value: use mean pooling over experts
             # CRITICAL: mean(dim=1) may create view, so we clone to ensure new tensor
             # CRITICAL FIX: Use contiguous() before mean() to ensure no view issues
             expert_nodes_t_contiguous = expert_nodes_t.contiguous()
             expert_features = expert_nodes_t_contiguous.mean(dim=1).clone().contiguous()  # [seq_len, expert_feature_dim]
-            print(f"[DEBUG] expert_features shape after mean: {expert_features.shape}")
             # Handle dimension mismatch if expert_feature_dim doesn't match
             if expert_features.shape[1] != configs.expert_feature_dim:
                 # Pad or truncate to match critic input dimension
@@ -1486,14 +1443,12 @@ class PPO:
             expert_val_pred_cloned = expert_val_pred_raw.clone().contiguous()  # [seq_len, 1] - completely new tensor, contiguous
             expert_val_pred = expert_val_pred_cloned.view(-1).clone()  # [seq_len] - view then clone to ensure independence
             del expert_val_pred_raw, expert_val_pred_cloned  # CRITICAL: Delete immediately
-            print(f"[DEBUG] expert_val_pred shape after critic: {expert_val_pred.shape}")
             
             # GPU value: use mean pooling over GPUs, only base features
             # CRITICAL: mean(dim=1) may create view, so we clone the result
             # CRITICAL FIX: Use contiguous() before slicing and mean() to ensure no view issues
             gpu_nodes_t_contiguous = gpu_nodes_t.contiguous()
             gpu_features_base = gpu_nodes_t_contiguous[:, :, :configs.gpu_feature_dim].mean(dim=1).clone().contiguous()  # [seq_len, gpu_feature_dim]
-            print(f"[DEBUG] gpu_features_base shape after mean: {gpu_features_base.shape}")
             
             # CRITICAL FIX: Ensure gpu_features_base is completely independent before passing to critic
             # This prevents any view operations from causing inplace modification errors
@@ -1505,7 +1460,6 @@ class PPO:
             gpu_val_pred_cloned = gpu_val_pred_raw.clone().contiguous()  # [seq_len, 1] - completely new tensor, contiguous
             gpu_val_pred = gpu_val_pred_cloned.view(-1).clone()  # [seq_len] - view then clone to ensure independence
             del gpu_val_pred_raw, gpu_val_pred_cloned  # CRITICAL: Delete immediately
-            print(f"[DEBUG] gpu_val_pred shape after critic: {gpu_val_pred.shape}")
             
             # CRITICAL FIX: Store only input data (rewards, dones, node features) outside k_epochs loop
             # Values and advantages will be recomputed inside k_epochs loop using current network parameters
@@ -1521,15 +1475,19 @@ class PPO:
             
             # Delete intermediate values to free memory
             del expert_val_pred, gpu_val_pred, expert_features, gpu_features_base
+            # Clear GPU cache periodically to prevent OOM
+            if device.type == "cuda" and i % max(1, b_size // 4) == 0:
+                torch.cuda.empty_cache()
         # CRITICAL FIX: Values and advantages will be recomputed inside k_epochs loop
         # This ensures we always use the latest network parameters and avoid version conflicts
         # No need to compute them here - they will be computed at the start of each k_epochs iteration
         
+        # Clear GPU cache before k_epochs loop to free memory
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        
         for _ in range(configs.k_epochs):
-            current_expert_lr = self.expert_optimizer.param_groups[0]['lr']
-            current_gpu_lr = self.gpu_optimizer.param_groups[0]['lr']
-            print(f"Epoch {_}: Expert LR = {current_expert_lr:.8f}, GPU LR = {current_gpu_lr:.8f}")
-            
+            # Learning rate logging removed (can be added back if needed with rank 0 check)
             # CRITICAL FIX: Recompute values and advantages at the start of each k_epochs iteration
             # This ensures we always use the latest network parameters and avoid version conflicts
             # Values depend on current critic network, so they must be recomputed after network updates
@@ -1833,14 +1791,18 @@ class PPO:
                 
                 if expert_nodes is None:
                     continue
+                # CRITICAL: Ensure device is set before creating tensors
+                if device.type == "cuda":
+                    torch.cuda.set_device(device.index)
                 # Use clone instead of deepcopy for efficiency (tensor is already on correct device)
-                env_expert_nodes = torch.Tensor(expert_nodes).to(device).requires_grad_(False)
+                # CRITICAL: Use torch.from_numpy to avoid default device issues, then explicitly move to device
+                env_expert_nodes = torch.from_numpy(expert_nodes).to(device=device, dtype=torch.float32).requires_grad_(False)
                 t_s = time.time()
                 # Get GPU load summary for expert selection (from current state)
                 # Reconstruct from gpu_nodes stored in memory
                 # gpu_nodes shape: [batch_size, n_g, feature_dim + embedding_dim]
                 # Use the stacked gpu_nodes from above
-                gpu_nodes_from_memory = torch.Tensor(env_gpu_nodes).to(device)  # [seq_len, n_g, ...]
+                gpu_nodes_from_memory = torch.from_numpy(env_gpu_nodes).to(device=device, dtype=torch.float32)  # [seq_len, n_g, ...]
                 # For gpu_load_summary, compute for all timesteps to match ep_nodes batch_size (seq_len)
                 # gpu_nodes_from_memory shape: [seq_len, n_g, feature_dim]
                 if gpu_nodes_from_memory.shape[2] >= 9:  # Check if queue_length (index 8) exists
@@ -1861,10 +1823,18 @@ class PPO:
                 # Detaching ensures we don't create shared computation graph nodes across k_epochs iterations
                 if hidden_state is not None:
                     # Detach both h and c if hidden_state is a tuple (LSTM)
+                    # CRITICAL: Ensure hidden_state is on the correct device
                     if isinstance(hidden_state, tuple):
-                        hidden_state = (hidden_state[0].detach(), hidden_state[1].detach())
+                        hidden_state = (
+                            hidden_state[0].detach().to(device=device),
+                            hidden_state[1].detach().to(device=device)
+                        )
                     else:
-                        hidden_state = hidden_state.detach()
+                        hidden_state = hidden_state.detach().to(device=device)
+                else:
+                    # CRITICAL: If hidden_state is None, it will be created in forward, but ensure device is set
+                    if device.type == "cuda":
+                        torch.cuda.set_device(device.index)
                 
                 expert_prob, expert_index, ep_prob, hidden_state, rnn_output = self.expert_policy(
                     ep_nodes=env_expert_nodes,  # [seq_len, n_e, expert_feature_dim]
@@ -2408,11 +2378,31 @@ class PPO:
             for key in self.update_metrics:
                 self.update_metrics[key].clear()
         
+        # Clear GPU cache after update to free memory
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        
         return expert_loss_sum.mean().item(), gpu_loss_sum.mean().item(), monitoring_metrics
 
 
 def main(epochs):
     """Main training function"""
+    # CRITICAL: Set device FIRST, before any other operations
+    # This ensures all subsequent operations use the correct GPU
+    if configs.device.startswith("cuda:"):
+        device_id = int(configs.device.split(":")[1])
+        if torch.cuda.is_available() and device_id < torch.cuda.device_count():
+            torch.cuda.set_device(device_id)
+            print(f"[INIT] Set CUDA device to {device_id} before any operations")
+    
+    # Check if running on rank 0 (for distributed training)
+    try:
+        import torch.distributed as dist
+        is_rank_0 = not dist.is_initialized() or dist.get_rank() == 0
+    except:
+        # If distributed is not available, assume rank 0
+        is_rank_0 = True
+    
     try:
         from .uniform_instance import Regular_Dataset
         from .Simulate_Env import Simulate_Env
@@ -2472,30 +2462,96 @@ def main(epochs):
     from tqdm import tqdm
     
     log = []
+    # CRITICAL: Handle CUDA_VISIBLE_DEVICES environment variable
+    # If CUDA_VISIBLE_DEVICES is set, PyTorch will remap GPU indices
+    # For example, if CUDA_VISIBLE_DEVICES=5, then GPU 5 becomes cuda:0 in PyTorch
+    # Note: os is already imported at the top of the file
+    cuda_visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES', None)
+    if cuda_visible_devices is not None and is_rank_0:
+        print(f"[DEVICE] CUDA_VISIBLE_DEVICES={cuda_visible_devices} is set. GPU indices will be remapped.")
+    
     # Auto-detect available device or use config device
     # Check if the configured device is available
     if configs.device.startswith("cuda:"):
         device_id = int(configs.device.split(":")[1])
-        if torch.cuda.is_available() and device_id < torch.cuda.device_count():
-            device = torch.device(configs.device)
-        else:
-            # Fallback to default CUDA device (cuda:0) or CPU
-            if torch.cuda.is_available():
-                device = torch.device("cuda:0")
-                print(f"Warning: Configured device {configs.device} is not available. Using cuda:0 instead.")
+        if torch.cuda.is_available():
+            # CRITICAL: If CUDA_VISIBLE_DEVICES is set, the actual device index may be remapped
+            # For example, if CUDA_VISIBLE_DEVICES=5, then device_id=5 should use cuda:0
+            # But if we want to use GPU 5 and CUDA_VISIBLE_DEVICES is not set, use cuda:5
+            # If CUDA_VISIBLE_DEVICES is set, we need to check if device_id matches
+            actual_device_count = torch.cuda.device_count()
+            
+            if cuda_visible_devices is not None:
+                # CUDA_VISIBLE_DEVICES is set, GPU indices are remapped
+                # Parse the visible devices
+                visible_list = [int(x.strip()) for x in cuda_visible_devices.split(',') if x.strip()]
+                if device_id in visible_list:
+                    # Find the index in the visible list (this becomes cuda:0, cuda:1, etc.)
+                    remapped_index = visible_list.index(device_id)
+                    device = torch.device(f"cuda:{remapped_index}")
+                    torch.cuda.set_device(remapped_index)
+                    if is_rank_0:
+                        print(f"[DEVICE] GPU {device_id} is remapped to {device} (CUDA_VISIBLE_DEVICES={cuda_visible_devices})")
+                else:
+                    # Requested GPU is not in visible list, use first available
+                    device = torch.device("cuda:0")
+                    torch.cuda.set_device(0)
+                    if is_rank_0:
+                        print(f"[DEVICE] Warning: GPU {device_id} not in CUDA_VISIBLE_DEVICES={cuda_visible_devices}. Using {device} instead.")
             else:
-                device = torch.device("cpu")
-                print(f"Warning: CUDA is not available. Using CPU instead.")
+                # CUDA_VISIBLE_DEVICES is not set, use device_id directly
+                if device_id < actual_device_count:
+                    device = torch.device(configs.device)
+                    torch.cuda.set_device(device_id)
+                    if is_rank_0:
+                        print(f"[DEVICE] Using GPU {device_id} directly (CUDA_VISIBLE_DEVICES not set)")
+                else:
+                    device = torch.device("cuda:0")
+                    torch.cuda.set_device(0)
+                    if is_rank_0:
+                        print(f"[DEVICE] Warning: GPU {device_id} not available (only {actual_device_count} GPUs). Using cuda:0 instead.")
+            
+            # Clear any existing cache on this device
+            torch.cuda.empty_cache()
+        else:
+            # Fallback to CPU
+            device = torch.device("cpu")
+            if is_rank_0:
+                print(f"[DEVICE] Warning: CUDA is not available. Using CPU instead.")
     elif configs.device == "cpu":
         device = torch.device("cpu")
     else:
         # Default to cuda:0 if available, else CPU
         if torch.cuda.is_available():
+            torch.cuda.set_device(0)
             device = torch.device("cuda:0")
         else:
             device = torch.device("cpu")
     
-    print(f"Using device: {device}")
+    # CRITICAL: Verify device is set correctly and show current device
+    if device.type == "cuda":
+        # Double-check: ensure we're on the correct device
+        torch.cuda.set_device(device.index)  # Force set device
+        current_device = torch.cuda.current_device()
+        if is_rank_0:
+            print(f"[DEVICE] Requested GPU: {device.index}, Current CUDA device: {current_device}")
+            print(f"[DEVICE] GPU {device.index} name: {torch.cuda.get_device_name(device.index)}")
+            print(f"[DEVICE] GPU {device.index} memory: {torch.cuda.get_device_properties(device.index).total_memory / 1e9:.2f} GB")
+            if current_device != device.index:
+                print(f"[DEVICE] WARNING: Device mismatch! Current: {current_device}, Target: {device.index}")
+                print(f"[DEVICE] Attempting to fix by setting device to {device.index}...")
+                torch.cuda.set_device(device.index)
+                current_device = torch.cuda.current_device()
+                if current_device != device.index:
+                    raise RuntimeError(f"Failed to set device to {device.index}, current device is {current_device}")
+                else:
+                    print(f"[DEVICE] ✓ Successfully set device to {device.index}")
+    
+    if is_rank_0:
+        print(f"Using device: {device}")
+        if device.type == "cuda":
+            current_device = torch.cuda.current_device()
+            print(f"Final verification - Current CUDA device: {current_device}, Target: {device.index}")
     
     # Update configs.device to the detected device for consistent usage throughout training
     # This ensures all models and tensors use the correct device
@@ -2516,6 +2572,10 @@ def main(epochs):
          hidden_dim_critic=configs.hidden_dim_critic)
     
     # Move all models to the specified device
+    # CRITICAL: Ensure device is set before moving models
+    if device.type == "cuda":
+        torch.cuda.set_device(device.index)
+    
     ppo.expert_policy = ppo.expert_policy.to(device)
     ppo.gpu_policy = ppo.gpu_policy.to(device)
     ppo.old_expert_policy = ppo.old_expert_policy.to(device)
@@ -2523,6 +2583,64 @@ def main(epochs):
     ppo.expert_critic = ppo.expert_critic.to(device)
     ppo.gpu_critic = ppo.gpu_critic.to(device)
     
+    # Verify all models are on the correct device
+    if is_rank_0 and device.type == "cuda":
+        try:
+            expert_device = next(ppo.expert_policy.parameters()).device
+            gpu_device = next(ppo.gpu_policy.parameters()).device
+            if expert_device.index == device.index and gpu_device.index == device.index:
+                print(f"✓ All models successfully moved to GPU {device.index}")
+            else:
+                print(f"⚠ Warning: Models on {expert_device} and {gpu_device}, expected {device}")
+        except:
+            pass
+    
+    # 自动加载预训练LSTM权重（如果启用）
+    if getattr(configs, 'use_pretrained_predictor', False):
+        # 使用与agent_utils相同的导入方式
+        try:
+            from .utils.weight_transfer import load_and_transfer_weights
+        except ImportError:
+            # 如果相对导入失败，使用动态导入（与agent_utils一致）
+            import importlib.util
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            spec_weight_transfer = importlib.util.spec_from_file_location(
+                "fmoe.utils.weight_transfer", 
+                os.path.join(current_dir, "utils", "weight_transfer.py")
+            )
+            weight_transfer_module = importlib.util.module_from_spec(spec_weight_transfer)
+            spec_weight_transfer.loader.exec_module(weight_transfer_module)
+            load_and_transfer_weights = weight_transfer_module.load_and_transfer_weights
+        predictor_path = getattr(configs, 'pretrained_predictor_path', 
+                                './saved_models/routing_predictor_v4/best_model.pth')
+        if os.path.exists(predictor_path):
+            if is_rank_0:
+                print(f"\n{'='*60}")
+                print(f"加载预训练LSTM权重从: {predictor_path}")
+                print(f"{'='*60}")
+            try:
+                transfer_stats = load_and_transfer_weights(predictor_path, ppo.expert_policy, device=str(device))
+                # 同步到old_expert_policy（PPO算法需要）
+                ppo.old_expert_policy.load_state_dict(ppo.expert_policy.state_dict())
+                if is_rank_0:
+                    print(f"✓ 预训练权重加载完成")
+                    print(f"  - 匹配的权重: {transfer_stats['matched']}")
+                    print(f"  - 适配的权重: {transfer_stats['adapted']}")
+                    print(f"  - 跳过的权重: {transfer_stats['skipped']}")
+                    if transfer_stats['errors']:
+                        print(f"  - 错误数量: {len(transfer_stats['errors'])}")
+                        for error in transfer_stats['errors'][:3]:  # 只显示前3个错误
+                            print(f"    * {error}")
+            except Exception as e:
+                if is_rank_0:
+                    print(f"⚠ 预训练权重加载失败: {e}，继续从头训练")
+                    import traceback
+                    traceback.print_exc()
+        else:
+            if is_rank_0:
+                print(f"⚠ 预训练权重文件不存在: {predictor_path}，继续从头训练")
+    
+    # 加载RL训练checkpoint（如果提供）
     if configs.ckpt_path is not None:
         expert_ckpt = torch.load(os.path.join(configs.ckpt_path, "policy_expert.pth"), map_location=device, weights_only=False)
         gpu_ckpt = torch.load(os.path.join(configs.ckpt_path, "policy_gpu.pth"), map_location=device, weights_only=False)
@@ -2532,24 +2650,41 @@ def main(epochs):
         ppo.old_expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
         ppo.old_gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
         ppo.expert_optimizer.load_state_dict(expert_ckpt["optimizer_state_dict"])
-        print(f"Loaded checkpoint from {configs.ckpt_path}")
+        if is_rank_0:
+            print(f"Loaded checkpoint from {configs.ckpt_path}")
     else:
-        print("Training from scratch (no checkpoint provided)")
+        if not getattr(configs, 'use_pretrained_predictor', False) and is_rank_0:
+            print("Training from scratch (no checkpoint or pretrained weights provided)")
     
     def count_parameters(model):
         return sum(p.numel() for p in model.parameters() if p.requires_grad)
     
-    print(f"Total trainable parameters: Expert={count_parameters(ppo.expert_policy)}, GPU={count_parameters(ppo.gpu_policy)}")
+    if is_rank_0:
+        print(f"Total trainable parameters: Expert={count_parameters(ppo.expert_policy)}, GPU={count_parameters(ppo.gpu_policy)}")
     
     # Load data
     if not configs.use_data:
-        print("Error: use_data must be True. Please set configs.use_data=True and provide data_path")
+        if is_rank_0:
+            print("Error: use_data must be True. Please set configs.use_data=True and provide data_path")
         return
     
-    print(f"Loading data from: {configs.data_path}")
+    if is_rank_0:
+        print(f"Loading data from: {configs.data_path}")
     data = np.load(configs.data_path)
-    print(f"Data shape: {data.shape}")
-    train_dataset = Regular_Dataset(data)
+    if is_rank_0:
+        print(f"Data shape: {data.shape}")
+        print(f"Target train_step: {configs.train_step}")
+        # 检查数据格式：应该是 [num_samples, data_train_step, n_e, n_g]
+        if len(data.shape) == 4:
+            data_train_step = data.shape[1]
+            if data_train_step > configs.train_step:
+                if is_rank_0:
+                    print(f"[数据适配] 数据序列长度 ({data_train_step}) > 目标长度 ({configs.train_step})，将自动分割数据以充分利用")
+            elif data_train_step < configs.train_step:
+                if is_rank_0:
+                    print(f"[警告] 数据序列长度 ({data_train_step}) < 目标长度 ({configs.train_step})，训练时只会使用 {data_train_step} 步")
+    # 传递 target_train_step 参数，让数据集自动适配
+    train_dataset = Regular_Dataset(data, target_train_step=configs.train_step)
     train_dataset, validat_dataset = torch.utils.data.random_split(train_dataset, [train_dataset.train_size, train_dataset.val_size])
     
     # dataloader
@@ -2572,7 +2707,8 @@ def main(epochs):
     expert_losses, gpu_losses, rewards, critic_loss = [], [], [], []
     
     # ALL episode
-    print(f"Starting training for {epochs} epochs, {len(data_loader)} batches per epoch")
+    if is_rank_0:
+        print(f"Starting training for {epochs} epochs, {len(data_loader)} batches per epoch")
     for batch_idx, batch in enumerate(data_loader):
         env = Simulate_Env(configs.n_e * configs.n_g, configs.n_g)  # 注意：n_e是全局expert数量
         data_batch = batch.numpy()
@@ -2599,15 +2735,19 @@ def main(epochs):
         for state in tqdm(range(0, configs.train_step - 1), desc=f"Batch {batch_idx}"):
             data_s = data_batch[:, state, :, :]  # [batch_size, num_expert, num_gpu]
             data_new = data_batch[:, state + 1, :, :]
+            # CRITICAL: Ensure device is set before creating tensors
+            if device.type == "cuda":
+                torch.cuda.set_device(device.index)
             # Use direct tensor conversion (no need for deepcopy)
-            env_expert_nodes = torch.Tensor(expert_nodes).to(device).requires_grad_(False)
+            # CRITICAL: Use torch.from_numpy to avoid default device issues, then explicitly move to device
+            env_expert_nodes = torch.from_numpy(expert_nodes).to(device=device, dtype=torch.float32).requires_grad_(False)
             t1 = time.time()
             
             # Extract GPU load summary for expert selection
             # GPU load summary: [compute_load, comm_load, replica_count, queue_length] per GPU
             # Aggregate to [batch_size, 4] by taking mean across GPUs
             # gpu_nodes shape: [batch_size, n_g, feature_dim + embedding_dim]
-            gpu_nodes_tensor = torch.Tensor(gpu_nodes).to(device)
+            gpu_nodes_tensor = torch.from_numpy(gpu_nodes).to(device=device, dtype=torch.float32)
             if gpu_nodes_tensor.shape[2] >= 9:  # Check if queue_length (index 8) exists
                 gpu_load_summary = gpu_nodes_tensor[:, :, [0, 1, 2, 8]].mean(dim=1)  # [batch_size, 4]
             else:
@@ -2618,6 +2758,17 @@ def main(epochs):
                     padding = torch.zeros(gpu_load_summary.shape[0], 4 - gpu_load_summary.shape[1], 
                                          device=gpu_load_summary.device)
                     gpu_load_summary = torch.cat([gpu_load_summary, padding], dim=1)
+            
+            # CRITICAL: Ensure hidden_state is on correct device before forward
+            if hidden_state is not None:
+                if isinstance(hidden_state, tuple):
+                    hidden_state = (hidden_state[0].to(device=device), hidden_state[1].to(device=device))
+                else:
+                    hidden_state = hidden_state.to(device=device)
+            else:
+                # Ensure device is set if hidden_state is None
+                if device.type == "cuda":
+                    torch.cuda.set_device(device.index)
             
             expert_prob, expert_index, ep_prob, hidden_state, rnn_output = ppo.old_expert_policy(
                 ep_nodes=env_expert_nodes,
@@ -2630,7 +2781,7 @@ def main(epochs):
             # ep_prob: [batch_size, num_experts] - probability distribution
             # expert_index: [batch_size] - selected expert indices
             expert_confidence = torch.gather(ep_prob, 1, expert_index.unsqueeze(1))  # [batch_size, 1] - confidence for selected expert
-            hidden_one = rnn_output.clone().detach().to(device).requires_grad_(False)
+            hidden_one = rnn_output.clone().detach().to(device=device).requires_grad_(False)
             del rnn_output
             
             # Fix: Use global expert count (n_e * n_g) instead of local expert count (n_e)
@@ -2812,9 +2963,14 @@ def main(epochs):
                 # Reward components for detailed analysis
                 'speedup_reward': [],
                 'load_balance_reward': [],
+                'communication_reduction_reward': [],
+                'communication_reduction_ratio': [],
+                'baseline_comm_total': [],
+                'rl_comm_total': [],
                 'replica_penalty': []
             }
-            exp_per_gpu = configs.n_e  # 每个GPU的专家数
+            # Fix: exp_per_gpu应该是每个GPU上的专家数，对于全局专家数n_e * n_g，每个GPU有n_e个专家
+            exp_per_gpu = configs.n_e  # 每个GPU的专家数（全局专家数n_e * n_g，分配到n_g个GPU，每个GPU有n_e个）
             
             # Fix: Simulate_Env has batch_size=1, so we should use k=0 for all env-related arrays
             # data_new may have larger batch_size from DataLoader, but env state is always batch_size=1
@@ -2883,6 +3039,29 @@ def main(epochs):
                 # Normalize: (1.0 / load_balance) - 1.0, so 1.0 -> 0, 2.0 -> -0.5, 0.5 -> 1.0
                 load_balance_reward = (1.0 / (load_balance_raw + 1e-6)) - 1.0
                 
+                # Calculate communication reduction reward (奖励减少通信开销)
+                # Baseline通信量：每个GPU需要从其他GPU接收的令牌数（在baseline场景下，所有远程令牌都需要传输）
+                baseline_comm_total = 0.0
+                for gp in range(configs.n_g):
+                    gp_expert_range = slice(gp * exp_per_gpu, (gp + 1) * exp_per_gpu)
+                    local_tokens = np.sum(data_new[k, gp_expert_range, gp])  # Local tokens
+                    remote_tokens = np.sum(data_new[k, gp_expert_range, :]) - local_tokens  # Remote tokens (need transfer in baseline)
+                    baseline_comm_total += remote_tokens
+                
+                # RL策略通信量：从gpu_nodes中获取（索引1是通信比率comm_ratio）
+                rl_comm_total = np.sum(gpu_nodes[env_idx, :, 1])  # Sum of communication ratios across all GPUs
+                
+                # 计算通信减少比例：范围[0, 1]，1表示完全消除通信，0表示无改善
+                if baseline_comm_total > 1e-6:
+                    comm_reduction_ratio = (baseline_comm_total - rl_comm_total) / baseline_comm_total
+                    # 中心化：将范围从[0, 1]映射到[-1, 1]，然后归一化到合理范围
+                    # comm_reduction_ratio=0.5 (50%减少) -> reward=0, 完全消除(1.0) -> reward=1.0, 无改善(0.0) -> reward=-1.0
+                    communication_reduction_reward = 2.0 * comm_reduction_ratio - 1.0  # Range: [-1, 1]
+                else:
+                    # 如果baseline通信量很小（接近0），说明通信不是瓶颈，奖励设为0
+                    communication_reduction_reward = 0.0
+                    comm_reduction_ratio = 0.0
+                
                 # Calculate replica penalty (linear penalty for excessive replicas)
                 total_replicas = np.sum(replica_map[env_idx, :, :])
                 ideal_replicas = configs.n_e * configs.n_g  # Each expert on its original GPU
@@ -2894,6 +3073,7 @@ def main(epochs):
                 reward = (
                     configs.beta_speedup * speedup_reward +
                     configs.beta_balance * load_balance_reward +
+                    configs.beta_reducecom * communication_reduction_reward +
                     configs.beta_replicas * replica_penalty
                 )
                 
@@ -2910,6 +3090,10 @@ def main(epochs):
                 # Record reward components for better analysis
                 metrics['speedup_reward'].append(speedup_reward)
                 metrics['load_balance_reward'].append(load_balance_reward)
+                metrics['communication_reduction_reward'].append(communication_reduction_reward)
+                metrics['communication_reduction_ratio'].append(comm_reduction_ratio)
+                metrics['baseline_comm_total'].append(baseline_comm_total)
+                metrics['rl_comm_total'].append(rl_comm_total)
                 metrics['replica_penalty'].append(replica_penalty)
                 
                 reward_list.append(reward)
@@ -2918,18 +3102,30 @@ def main(epochs):
             reward = np.array(reward_list)  # Shape: [actual_data_batch_size]
             
             # Log metrics every 10 steps for monitoring (during data collection)
+            # Only output on rank 0 (node 0, rank 0) to avoid duplicate output
             if state % 10 == 0 and batch_idx == 0:
-                print(f"\n[Step {state}] Environment & Reward Metrics:")
-                print(f"  === Performance ===")
-                print(f"    Latency - RL: {np.mean(metrics['latency_rl']):.4f}, Baseline: {np.mean(metrics['latency_baseline']):.4f}")
-                print(f"    Speedup: {np.mean(metrics['speedup']):.4f} (mean), {np.max(metrics['speedup']):.4f} (max), {np.min(metrics['speedup']):.4f} (min)")
-                print(f"    Load Balance: {np.mean(metrics['load_balance']):.4f} (lower is better, 1.0 = perfect)")
-                print(f"    Total Replicas: {np.mean(metrics['total_replicas']):.2f} (ideal: {ideal_replicas})")
-                print(f"  === Reward Components ===")
-                print(f"    Speedup Reward: {np.mean(metrics['speedup_reward']):.4f} (weight: {configs.beta_speedup})")
-                print(f"    Load Balance Reward: {np.mean(metrics['load_balance_reward']):.4f} (weight: {configs.beta_balance})")
-                print(f"    Replica Penalty: {np.mean(metrics['replica_penalty']):.4f} (weight: {configs.beta_replicas})")
-                print(f"    Total Reward: {np.mean(metrics['reward']):.4f} (mean), {np.std(metrics['reward']):.4f} (std)")
+                try:
+                    import torch.distributed as dist
+                    is_rank_0 = not dist.is_initialized() or dist.get_rank() == 0
+                except:
+                    is_rank_0 = True
+                
+                if is_rank_0:
+                    print(f"\n[Step {state}] Environment & Reward Metrics:")
+                    print(f"  === Performance ===")
+                    print(f"    Latency - RL: {np.mean(metrics['latency_rl']):.4f}, Baseline: {np.mean(metrics['latency_baseline']):.4f}")
+                    print(f"    Speedup: {np.mean(metrics['speedup']):.4f} (mean), {np.max(metrics['speedup']):.4f} (max), {np.min(metrics['speedup']):.4f} (min)")
+                    print(f"    Load Balance: {np.mean(metrics['load_balance']):.4f} (lower is better, 1.0 = perfect)")
+                    print(f"    Total Replicas: {np.mean(metrics['total_replicas']):.2f} (ideal: {ideal_replicas})")
+                    print(f"  === Communication ===")
+                    print(f"    Baseline Comm Total: {np.mean(metrics['baseline_comm_total']):.2f}, RL Comm Total: {np.mean(metrics['rl_comm_total']):.2f}")
+                    print(f"    Comm Reduction Ratio: {np.mean(metrics['communication_reduction_ratio']):.4f} (0=no reduction, 1=complete elimination)")
+                    print(f"  === Reward Components ===")
+                    print(f"    Speedup Reward: {np.mean(metrics['speedup_reward']):.4f} (weight: {configs.beta_speedup})")
+                    print(f"    Load Balance Reward: {np.mean(metrics['load_balance_reward']):.4f} (weight: {configs.beta_balance})")
+                    print(f"    Communication Reduction Reward: {np.mean(metrics['communication_reduction_reward']):.4f} (weight: {configs.beta_reducecom})")
+                    print(f"    Replica Penalty: {np.mean(metrics['replica_penalty']):.4f} (weight: {configs.beta_replicas})")
+                    print(f"    Total Reward: {np.mean(metrics['reward']):.4f} (mean), {np.std(metrics['reward']):.4f} (std)")
             # Done when reaching end of trajectory
             # data_batch_size is from DataLoader (configs.batch_size), but env state is batch_size=1
             actual_data_batch_size = data_new.shape[0]
@@ -2949,22 +3145,16 @@ def main(epochs):
         memory.expert_logprobs.append(expert_log_prob)
         memory.gpu_logprobs.append(gpu_log_prob)
         
-        # DEBUG: Print env_rewards structure before conversion
-        print(f"[DEBUG] Before tensor conversion:")
-        print(f"  env_rewards type: {type(env_rewards)}, length: {len(env_rewards) if hasattr(env_rewards, '__len__') else 'N/A'}")
-        if len(env_rewards) > 0:
-            print(f"  env_rewards[0] type: {type(env_rewards[0])}, shape: {env_rewards[0].shape if hasattr(env_rewards[0], 'shape') else len(env_rewards[0]) if hasattr(env_rewards[0], '__len__') else 'N/A'}")
-        
-        env_rewards_tensor = torch.tensor(env_rewards).float()
-        print(f"[DEBUG] env_rewards_tensor shape before permute: {env_rewards_tensor.shape}")
+        # CRITICAL: Ensure device is set before creating tensors
+        if device.type == "cuda":
+            torch.cuda.set_device(device.index)
+        # Convert numpy arrays to tensors and move to device
+        env_rewards_tensor = torch.from_numpy(np.array(env_rewards)).float().to(device=device)
         env_rewards_tensor = env_rewards_tensor.permute(1, 0)
-        print(f"[DEBUG] env_rewards_tensor shape after permute(1, 0): {env_rewards_tensor.shape}")
         memory.env_rewards.append(env_rewards_tensor)
         
-        env_done_tensor = torch.tensor(env_done).float()
-        print(f"[DEBUG] env_done_tensor shape before permute: {env_done_tensor.shape}")
+        env_done_tensor = torch.from_numpy(np.array(env_done)).float().to(device=device)
         env_done_tensor = env_done_tensor.permute(1, 0)
-        print(f"[DEBUG] env_done_tensor shape after permute(1, 0): {env_done_tensor.shape}")
         memory.env_done.append(env_done_tensor)
         # Stack values: each value is [data_batch_size], stack to [data_batch_size, seq_len]
         # Format should match env_rewards: [data_batch_size, seq_len]
@@ -2980,29 +3170,40 @@ def main(epochs):
         # ppo.update
         expert_loss, gpu_loss, monitoring_metrics = ppo.update(memory, batch_idx)
         
-        # Print comprehensive monitoring metrics
+        # Clear GPU cache after each batch update to prevent OOM
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        
+        # Print comprehensive monitoring metrics (only on rank 0)
         if monitoring_metrics is not None:
-            print(f"\n[Batch {batch_idx}] Training Metrics:")
-            print(f"  === Advantage Statistics (GAE) ===")
-            print(f"    Mean: {monitoring_metrics['advantage_mean']:.6f}, Std: {monitoring_metrics['advantage_std']:.6f}")
-            print(f"  === Policy Ratio Distribution ===")
-            print(f"    Expert - Mean: {monitoring_metrics['expert_ratio_mean']:.4f}, Std: {monitoring_metrics['expert_ratio_std']:.4f}")
-            print(f"    GPU - Mean: {monitoring_metrics['gpu_ratio_mean']:.4f}, Std: {monitoring_metrics['gpu_ratio_std']:.4f}")
-            print(f"  === Value Prediction (Critic) ===")
-            print(f"    Predicted - Mean: {monitoring_metrics['value_pred_mean']:.6f}, Std: {monitoring_metrics['value_pred_std']:.6f}")
-            print(f"    Returns - Mean: {monitoring_metrics['returns_mean']:.6f}, Std: {monitoring_metrics['returns_std']:.6f}")
-            print(f"  === Critic Loss ===")
-            print(f"    Expert Critic: {monitoring_metrics['expert_critic_loss']:.6f}")
-            print(f"    GPU Critic: {monitoring_metrics['gpu_critic_loss']:.6f}")
-            print(f"  === Gradient Norms ===")
-            print(f"    Expert Policy: {monitoring_metrics['expert_policy_grad_norm']:.4f}")
-            print(f"    Expert Critic: {monitoring_metrics['expert_critic_grad_norm']:.4f}")
-            print(f"    GPU Policy: {monitoring_metrics['gpu_policy_grad_norm']:.4f}")
-            print(f"    GPU Critic: {monitoring_metrics['gpu_critic_grad_norm']:.4f}")
+            try:
+                import torch.distributed as dist
+                is_rank_0_here = not dist.is_initialized() or dist.get_rank() == 0
+            except:
+                is_rank_0_here = True
+            
+            if is_rank_0_here:
+                print(f"\n[Batch {batch_idx}] Training Metrics:")
+                print(f"  === Advantage Statistics (GAE) ===")
+                print(f"    Mean: {monitoring_metrics['advantage_mean']:.6f}, Std: {monitoring_metrics['advantage_std']:.6f}")
+                print(f"  === Policy Ratio Distribution ===")
+                print(f"    Expert - Mean: {monitoring_metrics['expert_ratio_mean']:.4f}, Std: {monitoring_metrics['expert_ratio_std']:.4f}")
+                print(f"    GPU - Mean: {monitoring_metrics['gpu_ratio_mean']:.4f}, Std: {monitoring_metrics['gpu_ratio_std']:.4f}")
+                print(f"  === Value Prediction (Critic) ===")
+                print(f"    Predicted - Mean: {monitoring_metrics['value_pred_mean']:.6f}, Std: {monitoring_metrics['value_pred_std']:.6f}")
+                print(f"    Returns - Mean: {monitoring_metrics['returns_mean']:.6f}, Std: {monitoring_metrics['returns_std']:.6f}")
+                print(f"  === Critic Loss ===")
+                print(f"    Expert Critic: {monitoring_metrics['expert_critic_loss']:.6f}")
+                print(f"    GPU Critic: {monitoring_metrics['gpu_critic_loss']:.6f}")
+                print(f"  === Gradient Norms ===")
+                print(f"    Expert Policy: {monitoring_metrics['expert_policy_grad_norm']:.4f}")
+                print(f"    Expert Critic: {monitoring_metrics['expert_critic_grad_norm']:.4f}")
+                print(f"    GPU Policy: {monitoring_metrics['gpu_policy_grad_norm']:.4f}")
+                print(f"    GPU Critic: {monitoring_metrics['gpu_critic_grad_norm']:.4f}")
         
         memory.clear_memory()
         mean_time = calculate_average_except_one(env_rewards)
-        print(f"Batch {batch_idx}, mean_time: {mean_time}")
+        # Skip mean_time print (not critical for monitoring)
         log.append([batch_idx, mean_time])
         
         rewards.append(mean_time)
@@ -3042,8 +3243,16 @@ def main(epochs):
                 "optimizer_state_dict": ppo.gpu_optimizer.state_dict()
             }, gpu_savePath)
             
-            print('  Batch %d/%d, mean_time: %2.3f, expert_loss: %2.4f, gpu_loss: %2.4f, took: %2.4fs' %
-                  (batch_idx, len(data_loader), mean_time_cost, expert_mean_loss, gpu_mean_loss, times[-1]))
+            # Only print on rank 0
+            try:
+                import torch.distributed as dist
+                is_rank_0_here = not dist.is_initialized() or dist.get_rank() == 0
+            except:
+                is_rank_0_here = True
+            
+            if is_rank_0_here:
+                print('  Batch %d/%d, mean_time: %2.3f, expert_loss: %2.4f, gpu_loss: %2.4f, took: %2.4fs' %
+                      (batch_idx, len(data_loader), mean_time_cost, expert_mean_loss, gpu_mean_loss, times[-1]))
             
             # performance validation
             t4 = time.time()
@@ -3070,12 +3279,21 @@ def main(epochs):
                 }, gpu_savePath)
                 record = validation_log
             
-            print('The validation quality is:', validation_log)
-            print('The validation faster is:', reward_fast.item() if torch.is_tensor(reward_fast) else reward_fast)
+            if is_rank_0_here:
+                print('The validation quality is:', validation_log)
+                print('The validation faster is:', reward_fast.item() if torch.is_tensor(reward_fast) else reward_fast)
 
 
 if __name__ == '__main__':
     total1 = time.time()
     main(10)
     total2 = time.time()
-    print(f"Training clock time: {total2 - total1} seconds")
+    # Only print on rank 0
+    try:
+        import torch.distributed as dist
+        is_rank_0_final = not dist.is_initialized() or dist.get_rank() == 0
+    except:
+        is_rank_0_final = True
+    
+    if is_rank_0_final:
+        print(f"Training clock time: {total2 - total1} seconds")
