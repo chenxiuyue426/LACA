@@ -1212,7 +1212,10 @@ class GPU_ACTOR(nn.Module):
         # GPU_Decoder expects input_dim = gpu_output_dim + hidden_dim // 2
         # So we always need to concatenate expert_confidence_embedding (even if expert_confidence is None, use zero embedding)
         # This ensures h_gp_node_with_conf and h_gp_global_with_conf always have dimension (gpu_output_dim + hidden_dim // 2)
-        n_g = h_gp_node.shape[1]
+        # CRITICAL: h_gp_node的shape可能是[batch_size, n_g * 2, ...]（包含潜在状态）
+        # 但是n_g应该从configs获取，而不是从h_gp_node.shape[1]获取
+        n_nodes = h_gp_node.shape[1]  # 实际节点数（可能是n_g * 2）
+        n_g = configs.n_g  # GPU数量（从configs获取）
         batch_size = h_gp_node.shape[0]
         device = h_gp_node.device
         dtype = h_gp_node.dtype
@@ -1229,23 +1232,106 @@ class GPU_ACTOR(nn.Module):
             # This ensures h_gp_node_with_conf and h_gp_global_with_conf always have the expected dimension
             expert_conf_embedding = torch.zeros(batch_size, confidence_dim, device=device, dtype=dtype)
         
-        # Expand to match GPU node dimension: [batch_size, n_g, hidden_dim // 2]
-        expert_conf_embedding_expanded = expert_conf_embedding.unsqueeze(1).repeat(1, n_g, 1)  # [batch_size, n_g, hidden_dim // 2]
+        # Expand to match GPU node dimension: [batch_size, n_nodes, hidden_dim // 2]
+        expert_conf_embedding_expanded = expert_conf_embedding.unsqueeze(1).repeat(1, n_nodes, 1)  # [batch_size, n_nodes, hidden_dim // 2]
         # Concatenate GPU embeddings with expert confidence (always, to maintain consistent dimensions)
-        h_gp_node_with_conf = torch.cat([h_gp_node, expert_conf_embedding_expanded], dim=-1)  # [batch_size, n_g, gpu_output_dim + hidden_dim // 2]
+        h_gp_node_with_conf = torch.cat([h_gp_node, expert_conf_embedding_expanded], dim=-1)  # [batch_size, n_nodes, gpu_output_dim + hidden_dim // 2]
         # Add to global embedding: use original embedding (before expansion) to compute global mean
         # expert_conf_embedding is [batch_size, hidden_dim // 2], mean(dim=0) gives [hidden_dim // 2]
         expert_conf_global = expert_conf_embedding.mean(dim=0).unsqueeze(0).repeat(batch_size, 1)  # [batch_size, hidden_dim // 2]
         h_gp_global_with_conf = torch.cat([h_gp_global, expert_conf_global], dim=-1)  # [batch_size, gpu_output_dim + hidden_dim // 2]
         
         gp_probs = self.gp_decoder(h_gp_node_with_conf, h_gp_global_with_conf, old_policy)
-        distribution = torch.distributions.Categorical(gp_probs)
-        # 使用torch.rand替代random.random，避免import开销，且自动在正确device上
-        if configs.epsilon > 0 and torch.rand(1, device=gp_probs.device).item() <= configs.epsilon:
-            gp_index = distribution.sample()
+        
+        # 支持多GPU选择模式
+        # CRITICAL: gp_probs的shape是[batch_size, n_nodes]，其中n_nodes = n_g * 2（当前状态n_g + 潜在状态n_g）
+        # 但是在多GPU选择模式下，我们需要的是前n_g个节点（当前状态）的概率
+        # 或者需要从n_nodes中提取GPU索引
+        gpu_multi_selection = getattr(configs, 'gpu_multi_selection', False)
+        gpu_selection_mode = getattr(configs, 'gpu_selection_mode', 'bernoulli')
+        
+        # 提取前n_g个节点的概率（当前状态GPU节点）
+        # 注意：gp_probs的shape是[batch_size, n_nodes]，其中n_nodes可能是n_g*2
+        # 对于多GPU选择，我们只使用前n_g个节点（当前状态）
+        n_nodes = gp_probs.shape[1]
+        if n_nodes > n_g:
+            # 如果节点数大于GPU数（包含潜在状态），只使用前n_g个（当前状态）
+            gp_probs_gpu = gp_probs[:, :n_g]
         else:
-            gp_index = torch.argmax(gp_probs, dim=1)
-        return distribution.log_prob(gp_index), gp_index, gp_probs
+            # 如果节点数等于GPU数，直接使用
+            gp_probs_gpu = gp_probs
+        
+        if gpu_multi_selection and gpu_selection_mode == 'bernoulli':
+            # 使用Independent Bernoulli分布：每个GPU独立判断是否创建副本
+            from torch.distributions.bernoulli import Bernoulli
+            # gp_probs已经是概率，直接使用
+            # 对于每个GPU，使用sigmoid将概率转换为[0,1]范围（如果已经是概率则直接使用）
+            # 使用阈值或直接采样
+            gpu_selection_threshold = getattr(configs, 'gpu_selection_threshold', 0.3)
+            # 方法1：基于阈值（确定性）
+            if configs.epsilon <= 0 or torch.rand(1, device=gp_probs_gpu.device).item() > configs.epsilon:
+                # Greedy模式：概率>阈值则选择
+                gpu_mask = (gp_probs_gpu > gpu_selection_threshold).float()
+            else:
+                # 采样模式：使用Bernoulli分布采样
+                distribution = Bernoulli(probs=gp_probs_gpu)
+                gpu_mask = distribution.sample().float()  # [batch_size, n_g]，每个位置是0或1
+            
+            # 计算log_prob（独立Bernoulli的log_prob是每个GPU的log_prob求和）
+            distribution = Bernoulli(probs=gp_probs_gpu)
+            gp_log_prob = distribution.log_prob(gpu_mask).sum(dim=1)  # [batch_size]
+            
+            # 转换为GPU索引列表（用于兼容现有代码）
+            # 为了兼容，返回第一个被选择的GPU索引（如果没有选择则返回argmax）
+            gp_index_list = []
+            for i in range(batch_size):
+                gpu_selected_indices = torch.nonzero(gpu_mask[i] > 0.5, as_tuple=False).squeeze(-1)
+                if len(gpu_selected_indices) > 0:
+                    gp_index_list.append(gpu_selected_indices[0].item())
+                else:
+                    gp_index_list.append(torch.argmax(gp_probs_gpu[i]).item())
+            gp_index = torch.tensor(gp_index_list, device=gp_probs_gpu.device, dtype=torch.long)
+            
+            # 返回mask用于step方法
+            return gp_log_prob, gp_index, gp_probs, gpu_mask
+        elif gpu_multi_selection and gpu_selection_mode == 'topk':
+            # 使用Top-K采样：选择概率最高的K个GPU
+            gpu_selection_topk = getattr(configs, 'gpu_selection_topk', 4)
+            # 获取top-k索引（只在前n_g个节点中选择）
+            k = min(gpu_selection_topk, gp_probs_gpu.shape[1])
+            topk_values, topk_indices = torch.topk(gp_probs_gpu, k=k, dim=1)  # [batch_size, k]
+            # 创建mask（只针对前n_g个GPU）
+            gpu_mask = torch.zeros_like(gp_probs_gpu)
+            for i in range(batch_size):
+                gpu_mask[i, topk_indices[i]] = 1.0
+            # 计算log_prob（对于top-k，使用第一个GPU的log_prob作为近似）
+            # 注意：这不是完全准确的，但对于PPO训练通常足够
+            distribution = torch.distributions.Categorical(gp_probs_gpu)
+            gp_log_prob = distribution.log_prob(topk_indices[:, 0])  # 使用第一个作为主要action
+            # 返回第一个索引（用于兼容）
+            gp_index = topk_indices[:, 0]
+            # 返回完整的gp_probs用于兼容（包含所有n_nodes）
+            return gp_log_prob, gp_index, gp_probs, gpu_mask
+        else:
+            # 原有单GPU选择模式
+            # 注意：对于单GPU模式，gp_probs的shape可能是[batch_size, n_nodes]，其中n_nodes可能是n_g*2
+            # 需要解码：act_index = gpu_index // n_g, gpu_index = gpu_index % n_g
+            # 但为了兼容，我们直接使用gp_probs（包含所有节点）
+            distribution = torch.distributions.Categorical(gp_probs)
+            # 使用torch.rand替代random.random，避免import开销，且自动在正确device上
+            if configs.epsilon > 0 and torch.rand(1, device=gp_probs.device).item() <= configs.epsilon:
+                gp_index = distribution.sample()
+            else:
+                gp_index = torch.argmax(gp_probs, dim=1)
+            gp_log_prob = distribution.log_prob(gp_index)
+            # 创建单GPU mask（兼容性，只针对前n_g个GPU）
+            gpu_mask_gpu = torch.zeros(batch_size, n_g, device=gp_probs.device, dtype=torch.float32)
+            for i in range(batch_size):
+                # 解码：gp_index可能包含action type信息
+                decoded_gpu_idx = gp_index[i].item() % n_g
+                if decoded_gpu_idx < n_g:
+                    gpu_mask_gpu[i, decoded_gpu_idx] = 1.0
+            return gp_log_prob, gp_index, gp_probs, gpu_mask_gpu
 
         
 
@@ -2264,16 +2350,24 @@ class PPO:
                 gpu_update_links = torch.from_numpy(update_links).to(device).requires_grad_(False)
                 # Use expert confidence computed above
                 # CRITICAL: Clone gpu_policy outputs to break any view connections
-                gpu_prob, gpu_index, gp_prob = self.gpu_policy(
+                gpu_result = self.gpu_policy(
                     gp_nodes=gpu_update_nodes, 
                     gp_links=gpu_update_links, 
                     old_policy=False,
                     expert_confidence=expert_confidence  # [batch_size, 1]
                 )
+                # 支持多GPU选择模式（返回4个值）或单GPU模式（返回3个值）
+                if len(gpu_result) == 4:
+                    gpu_prob, gpu_index, gp_prob, gpu_mask_update = gpu_result
+                else:
+                    gpu_prob, gpu_index, gp_prob = gpu_result
+                    gpu_mask_update = None
                 # Clone outputs immediately to break view connections
                 gpu_index = gpu_index.clone().detach()  # [seq_len] - break view connection
-                gp_prob = gp_prob.clone()  # [seq_len, n_g*2] - independent copy
+                gp_prob = gp_prob.clone()  # [seq_len, n_g] - independent copy
                 gpu_prob = gpu_prob.clone()  # [seq_len] - independent copy
+                if gpu_mask_update is not None:
+                    gpu_mask_update = gpu_mask_update.clone().detach()  # [seq_len, n_g]
                 del gpu_update_links
                 del gpu_update_nodes
                 t_e = time.time()
@@ -2916,17 +3010,29 @@ def main(epochs):
         'gpu_loss': [],
         'reward_mean': [],
         'speedup_raw': [],
-        'actual_speedup': []
+        'actual_speedup': [],
+        'latency_rl': []
     }
     metrics_file = None
+    rl_routing_file = None
+    rl_replica_file = None
+    
+    # 全局batch计数器（跨epoch连续计数）
+    global_batch_idx = 0
     if is_rank_0:
         import csv
+        import json
         metrics_dir = os.path.join(configs.save_path, 'training_metrics')
         os.makedirs(metrics_dir, exist_ok=True)
         metrics_file = os.path.join(metrics_dir, 'training_metrics.csv')
         with open(metrics_file, 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(training_metrics.keys())
+        
+        # 创建RL监控文件（分离路由数据和replica_map）
+        rl_routing_file = os.path.join(metrics_dir, 'rl_routing_data.jsonl')  # 路由数据文件
+        rl_replica_file = os.path.join(metrics_dir, 'rl_replica_map.jsonl')  # replica_map文件
+        # JSONL格式：每行一个JSON对象，分别记录路由数据和replica_map
     
     
     # ========== 学习率调度器初始化 ==========
@@ -2954,7 +3060,16 @@ def main(epochs):
             if is_rank_0:
                 print(f"[LR_SCHEDULER] 启用Plateau学习率调度器: factor={lr_scheduler_factor}, patience={lr_scheduler_patience}, min_lr={lr_scheduler_min_lr}")
     
-    for batch_idx, batch in enumerate(data_loader):
+    # 外层循环：epoch循环
+    for epoch in range(epochs):
+        if is_rank_0:
+            print(f"\n{'='*60}")
+            print(f"Epoch {epoch+1}/{epochs}")
+            print(f"{'='*60}\n")
+        
+        # 内层循环：遍历每个batch
+        for batch_idx, batch in enumerate(data_loader):
+            global_batch_idx = epoch * len(data_loader) + batch_idx
         start = time.time()
         
         # 创建环境（启用layer级别管理）
@@ -3084,21 +3199,35 @@ def main(epochs):
             gpu_update_nodes = torch.from_numpy(update_nodes).to(device).requires_grad_(False)
             gpu_update_links = torch.from_numpy(update_links).to(device).requires_grad_(False)
             
-            gpu_prob, gpu_index, gp_prob = ppo.old_gpu_policy(
+            gpu_result = ppo.old_gpu_policy(
                 gp_nodes=gpu_update_nodes,
                 gp_links=gpu_update_links,
                 old_policy=True,
                 expert_confidence=expert_confidence
             )
+            # 支持多GPU选择模式（返回4个值）或单GPU模式（返回3个值）
+            if len(gpu_result) == 4:
+                gpu_prob, gpu_index, gp_prob, gpu_mask = gpu_result
+            else:
+                gpu_prob, gpu_index, gp_prob = gpu_result
+                gpu_mask = None
             
             # 13. 执行step，更新layer的放置方案
             if enable_layer_placement:
                 # CRITICAL FIX: 传递state参数给step_layer方法
                 # state是从layer_id映射来的时间步索引，用于标识当前处理的时间步
-                new_placement = env.step_layer(
-                    layer_id, expert_index.cpu().numpy(), gpu_index.cpu().numpy(),
-                    data_new, current_placement, state=state, faster=True
-                )
+                # 支持多GPU选择模式
+                gpu_multi_selection = getattr(configs, 'gpu_multi_selection', False)
+                if gpu_multi_selection and gpu_mask is not None:
+                    new_placement = env.step_layer_multi(
+                        layer_id, expert_index.cpu().numpy(), gpu_mask.cpu().numpy(),
+                        data_new, current_placement, state=state, faster=True
+                    )
+                else:
+                    new_placement = env.step_layer(
+                        layer_id, expert_index.cpu().numpy(), gpu_index.cpu().numpy(),
+                        data_new, current_placement, state=state, faster=True
+                    )
                 # 保存该layer的放置方案（用于分析，但同一batch内的其他layer不受影响）
                 env.update_layer_placement(0, layer_id, new_placement)
             else:
@@ -3225,22 +3354,13 @@ def main(epochs):
                 else:
                     speedup = 1.0
                 
-                # IMPROVED: 使用更敏感的reward函数，对微小改进给予适当奖励
-                # 对于speedup>1的情况，使用平方根尺度奖励（鼓励改进）
-                # 对于speedup<1的情况，使用更强的惩罚（避免退化）
+                # 使用线性reward函数以提高信号强度，让策略更容易学到优化
+                # 对于小的speedup改进也能产生明显的reward差异
                 speedup_reward_raw = speedup - 1.0
-                if speedup >= 1.0:
-                    # 改进情况：使用平方根尺度，使微小改进也能获得奖励
-                    # speedup=1.01时reward≈0.32, speedup=1.05时reward≈0.71, speedup=1.1时reward≈1.0
-                    # speedup=2.0时reward≈3.16
-                    speedup_reward = np.sqrt(max(0, speedup_reward_raw)) * 10.0  # 放大10倍以增强信号
-                else:
-                    # 退化情况：使用更强的惩罚，对退化更敏感
-                    # speedup=0.99时reward≈-1.0, speedup=0.9时reward≈-3.16, speedup=0.5时reward≈-7.07
-                    speedup_reward = -np.sqrt(max(0, -speedup_reward_raw)) * 10.0  # 放大10倍以增强惩罚信号
-                
-                # Clip到合理范围，允许更大的动态范围用于学习
-                speedup_reward = np.clip(speedup_reward, -10.0, 5.0)
+                # 使用线性函数：speedup=1.2时reward=16，speedup=1.5时reward=40
+                # 进一步增强speedup信号，让策略更敏感于性能改进
+                speedup_reward = speedup_reward_raw * 80.0  # 增大缩放因子，强化speedup信号
+                speedup_reward = np.clip(speedup_reward, -15.0, 50.0)  # 扩大reward范围
                 
                 # 计算load balance reward
                 load_balance_raw = calcu_loadbalance(
@@ -3282,18 +3402,31 @@ def main(epochs):
                 if communication_reduction_reward < -0.99:
                     communication_reduction_reward = -0.5  # 限制极端惩罚
                 
-                # 计算replica penalty（简化版：只约束总副本数和GPU容量）
+                # 计算replica penalty和奖励（鼓励适度副本创建）
                 # replica_map shape: [1, n_e, n_g]，replica_map[0, e, g] = 1表示全局expert e在GPU g上有副本
                 replica_map_2d = current_replica_map[0, :, :]  # [n_e, n_g]
                 n_e_global = env.number_of_experts  # 全局expert数量
                 n_g = env.number_of_gpus
                 
-                # 约束1：总副本数约束（鼓励适度副本，避免极端情况：所有expert在所有GPU上都有副本）
+                # 计算当前副本数
                 total_replicas = np.sum(replica_map_2d)
                 ideal_replicas = n_e_global  # 理想情况：每个expert一个副本
                 max_replicas_allowed = n_e_global * n_g  # 理论上限：所有expert在所有GPU上都有副本
-                # 允许适度副本用于负载均衡（如50%），超过则惩罚
                 target_replicas = ideal_replicas * 1.5  # 目标副本数（允许50%过度）
+                
+                # 新增：副本创建奖励（鼓励策略创建副本，但不要过度）
+                # 如果副本数在合理范围内（ideal_replicas到target_replicas），给予奖励
+                if total_replicas < ideal_replicas:
+                    # 副本数不足，给予创建奖励
+                    replica_creation_reward = (total_replicas / ideal_replicas) * 2.0  # 最多2.0奖励
+                elif total_replicas <= target_replicas:
+                    # 副本数在合理范围内，给予适度奖励
+                    replica_creation_reward = 1.0 - (total_replicas - ideal_replicas) / (target_replicas - ideal_replicas + 1e-6) * 0.5  # 1.0到0.5之间
+                else:
+                    # 副本数过多，给予惩罚
+                    replica_creation_reward = 0.0
+                
+                # 约束1：总副本数约束（超过target_replicas则惩罚）
                 excess_replicas = max(0.0, total_replicas - target_replicas)
                 excess_ratio = excess_replicas / (max_replicas_allowed - target_replicas + 1e-6)
                 # 平方根惩罚：适度过度惩罚小，接近上限惩罚大
@@ -3307,9 +3440,10 @@ def main(epochs):
                 gpu_violation_ratio = np.sum(gpu_violations) / (n_g * max_replicas_per_gpu + 1e-6)
                 gpu_penalty = -np.sqrt(np.clip(gpu_violation_ratio, 0, 1))
                 
-                # 组合惩罚（简单加权平均）
-                replica_penalty = total_penalty * 0.6 + gpu_penalty * 0.4
-                replica_penalty = np.clip(replica_penalty, -1.0, 0.0)
+                # 组合惩罚和奖励（简单加权平均）
+                replica_penalty_base = total_penalty * 0.6 + gpu_penalty * 0.4
+                replica_penalty = replica_penalty_base - replica_creation_reward  # 减去奖励（因为penalty是负数，减去奖励相当于增加奖励）
+                replica_penalty = np.clip(replica_penalty, -3.0, 0.0)  # 扩大范围以容纳创建奖励
                 
                 # 组合reward（所有组件已归一化，尺度一致）
                 reward = (
@@ -3319,30 +3453,8 @@ def main(epochs):
                     configs.beta_replicas * replica_penalty
                 )
                 
-                # IMPROVED: 添加reward shaping，引导策略向好的方向学习
-                reward_shaping = 0.0  # 初始化reward shaping
-                
-                # 1. 如果RL latency接近baseline（在1.5倍以内），给予小奖励，鼓励探索
-                if latency_rl > 1e-6 and latency_baseline > 1e-6:
-                    latency_ratio = latency_rl / latency_baseline
-                    if 0.8 <= latency_ratio <= 1.5:  # 性能在合理范围内
-                        reward_shaping = 0.2  # 小奖励，鼓励保持
-                    elif latency_ratio < 0.8:  # 性能明显改进
-                        reward_shaping = 0.5  # 更大奖励
-                    else:  # 性能退化严重
-                        reward_shaping = -0.3  # 适度惩罚
-                        # 避免极端退化导致训练不稳定
-                        if latency_ratio > 3.0:
-                            reward_shaping = -1.0  # 极端惩罚，但限制范围
-                    reward = reward + reward_shaping
-                
-                # 2. 如果负载均衡良好，给予额外奖励
-                if load_balance_raw > 0 and load_balance_raw < 1.2:  # 负载均衡良好
-                    reward = reward + 0.1
-                    reward_shaping = reward_shaping + 0.1
-                elif load_balance_raw > 2.0:  # 负载严重不均衡
-                    reward = reward - 0.2
-                    reward_shaping = reward_shaping - 0.2
+                # 移除reward shaping以提高训练稳定性
+                reward_shaping = 0.0
                 
                 # 3. 检查NaN和Inf值
                 if not np.isfinite(reward):
@@ -3354,8 +3466,7 @@ def main(epochs):
                     except NameError:
                         pass  # is_rank_0可能不在作用域内，忽略
                 
-                # Clip reward到合理范围，但允许更大的动态范围用于学习
-                reward = np.clip(reward, -15.0, 10.0)
+                reward = np.clip(reward, -25.0, 150.0)  # 扩大reward范围以匹配增强的speedup_reward尺度
                 reward_list.append(reward)
                 
                 # 保存奖励组件（用于详细输出）
@@ -3369,7 +3480,10 @@ def main(epochs):
                     'latency_rl': latency_rl,
                     'latency_baseline': latency_baseline,
                     'load_balance_raw': load_balance_raw,
-                    'reward_shaping': reward_shaping
+                    'reward_shaping': reward_shaping,
+                    'routing_data': current_data_new[0, :, :].tolist(),  # [n_e, n_g] 路由分布数据
+                    'replica_map': current_replica_map[0, :, :].tolist(),  # [n_e, n_g] 策略数据
+                    'layer_id': layer_id  # 记录layer ID
                 })
                 
                 # ADDED: 添加诊断输出（仅在特定条件下，避免日志过多）
@@ -3551,12 +3665,13 @@ def main(epochs):
             
             # 记录核心训练指标到CSV
             if is_rank_0 and metrics_file:
-                training_metrics['batch_idx'].append(batch_idx + 1)
+                training_metrics['batch_idx'].append(global_batch_idx + 1)
                 training_metrics['expert_loss'].append(expert_loss)
                 training_metrics['gpu_loss'].append(gpu_loss)
                 training_metrics['reward_mean'].append(reward_stats.get('mean', 0.0))
                 training_metrics['speedup_raw'].append(np.mean(speedup_raw_vals) if len(speedup_raw_vals) > 0 else 1.0)
                 training_metrics['actual_speedup'].append(actual_speedup if len(latency_baseline_vals) > 0 and actual_speedup > 0 else 1.0)
+                training_metrics['latency_rl'].append(np.mean(latency_rl_vals) if len(latency_rl_vals) > 0 else 0.0)
                 
                 try:
                     import csv
@@ -3568,8 +3683,95 @@ def main(epochs):
                             training_metrics['gpu_loss'][-1],
                             training_metrics['reward_mean'][-1],
                             training_metrics['speedup_raw'][-1],
-                            training_metrics['actual_speedup'][-1]
+                            training_metrics['actual_speedup'][-1],
+                            training_metrics['latency_rl'][-1]
                         ])
+                except Exception as e:
+                    pass  # 忽略写入错误
+            
+            # 记录RL策略监控数据到JSONL文件（分离路由数据和replica_map）
+            if is_rank_0 and rl_routing_file and rl_replica_file and reward_components_all:
+                try:
+                    import json
+                    # 按layer_id分组聚合数据（分别处理路由数据和replica_map）
+                    layer_routing_data = {}
+                    layer_replica_data = {}
+                    for comp in reward_components_all:
+                        layer_id = comp.get('layer_id', 0)
+                        if layer_id not in layer_routing_data:
+                            layer_routing_data[layer_id] = {
+                                'routing_data_list': [],
+                                'latency_rl_list': []
+                            }
+                            layer_replica_data[layer_id] = {
+                                'replica_map_list': [],
+                                'latency_rl_list': []
+                            }
+                        if 'routing_data' in comp:
+                            layer_routing_data[layer_id]['routing_data_list'].append(comp['routing_data'])
+                        if 'replica_map' in comp:
+                            layer_replica_data[layer_id]['replica_map_list'].append(comp['replica_map'])
+                        if 'latency_rl' in comp:
+                            layer_routing_data[layer_id]['latency_rl_list'].append(comp['latency_rl'])
+                            layer_replica_data[layer_id]['latency_rl_list'].append(comp['latency_rl'])
+                    
+                    # 计算路由数据的平均值
+                    routing_summary = {}
+                    for layer_id, data in layer_routing_data.items():
+                        if data['routing_data_list']:
+                            avg_routing = np.mean(data['routing_data_list'], axis=0).tolist()
+                            avg_latency_rl = np.mean(data['latency_rl_list']) if data['latency_rl_list'] else 0.0
+                            routing_summary[layer_id] = {
+                                'avg_routing_data': avg_routing,  # [n_e, n_g] 平均路由分布
+                                'avg_latency_rl': float(avg_latency_rl),
+                                'sample_count': len(data['routing_data_list'])
+                            }
+                    
+                    # 计算replica_map的平均值
+                    replica_summary = {}
+                    for layer_id, data in layer_replica_data.items():
+                        if data['replica_map_list']:
+                            avg_replica_map = np.mean(data['replica_map_list'], axis=0).tolist()
+                            avg_latency_rl = np.mean(data['latency_rl_list']) if data['latency_rl_list'] else 0.0
+                            replica_summary[layer_id] = {
+                                'avg_replica_map': avg_replica_map,  # [n_e, n_g] 平均策略
+                                'avg_latency_rl': float(avg_latency_rl),
+                                'sample_count': len(data['replica_map_list'])
+                            }
+                    
+                    # 写入路由数据文件（追加模式）
+                    routing_record = {
+                        'epoch': epoch + 1,
+                        'batch_idx_in_epoch': batch_idx + 1,
+                        'global_batch_idx': global_batch_idx + 1,
+                        'rl_batch_size': configs.batch_size,
+                        'total_samples_in_batch': len(reward_components_all),
+                        'layers': routing_summary,
+                        'batch_stats': {
+                            'avg_latency_rl': float(np.mean(latency_rl_vals)) if len(latency_rl_vals) > 0 else 0.0,
+                            'avg_latency_baseline': float(np.mean(latency_baseline_vals)) if len(latency_baseline_vals) > 0 else 0.0,
+                            'avg_speedup': float(actual_speedup) if actual_speedup > 0 else 1.0
+                        }
+                    }
+                    with open(rl_routing_file, 'a', encoding='utf-8') as f:
+                        f.write(json.dumps(routing_record, ensure_ascii=False) + '\n')
+                    
+                    # 写入replica_map文件（追加模式）
+                    replica_record = {
+                        'epoch': epoch + 1,
+                        'batch_idx_in_epoch': batch_idx + 1,
+                        'global_batch_idx': global_batch_idx + 1,
+                        'rl_batch_size': configs.batch_size,
+                        'total_samples_in_batch': len(reward_components_all),
+                        'layers': replica_summary,
+                        'batch_stats': {
+                            'avg_latency_rl': float(np.mean(latency_rl_vals)) if len(latency_rl_vals) > 0 else 0.0,
+                            'avg_latency_baseline': float(np.mean(latency_baseline_vals)) if len(latency_baseline_vals) > 0 else 0.0,
+                            'avg_speedup': float(actual_speedup) if actual_speedup > 0 else 1.0
+                        }
+                    }
+                    with open(rl_replica_file, 'a', encoding='utf-8') as f:
+                        f.write(json.dumps(replica_record, ensure_ascii=False) + '\n')
                 except Exception as e:
                     pass  # 忽略写入错误
             
@@ -3661,7 +3863,7 @@ def main(epochs):
             }, gpu_savePath)
             
             if is_rank_0:
-                print(f'Batch {batch_idx}/{len(data_loader)}, expert_loss: {expert_mean_loss:.4f}, gpu_loss: {gpu_mean_loss:.4f}, took: {times[-1]:.4f}s')
+                print(f'Epoch {epoch+1}/{epochs}, Batch {batch_idx+1}/{len(data_loader)}, expert_loss: {expert_mean_loss:.4f}, gpu_loss: {gpu_mean_loss:.4f}, took: {times[-1]:.4f}s')
             
             # 保存最佳模型（基于训练loss）
             if expert_loss + gpu_loss < record:

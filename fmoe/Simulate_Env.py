@@ -649,6 +649,98 @@ class Simulate_Env:
             self.gpu_load_history = saved_gpu_history
         
         return new_placement
+    
+    def step_layer_multi(self, layer_id, expert_index, gpu_mask, data, current_placement, state=None, faster=True):
+        """
+        为指定layer执行step操作（支持多GPU选择），返回更新后的放置方案
+        
+        Args:
+            layer_id: Layer索引
+            expert_index: 选择的expert索引 [batch_size] 或 [1]
+            gpu_mask: GPU选择mask [batch_size, n_g]，每个位置0或1表示是否在该GPU上创建副本
+            data: [batch_size, n_e, n_g] 输入数据
+            current_placement: [batch_size, n_e, n_g] 当前放置方案
+            state: 时间步索引（可选，如果为None则使用layer_id作为替代）
+            faster: 是否使用faster模式
+        
+        Returns:
+            new_placement: [batch_size, n_e, n_g] 更新后的放置方案
+        """
+        # 保存全局放置方案和GPU历史记录（用于恢复）
+        saved_history = self.history_expert_gpu.copy()
+        saved_expert_history_layer = None
+        if (self.expert_load_history is not None and 
+            layer_id < len(self.expert_load_history)):
+            saved_expert_history_layer = [dict(h) for h in self.expert_load_history[layer_id]]
+        saved_gpu_history = [dict(h) for h in self.gpu_load_history] if hasattr(self, 'gpu_load_history') and self.gpu_load_history else []
+        
+        # 使用当前layer的放置方案（临时替换）
+        self.history_expert_gpu = current_placement.copy()
+        
+        # 处理输入维度
+        if len(expert_index.shape) == 0:
+            expert_index = expert_index.reshape(1)
+        expert_selected = expert_index[0].item()
+        
+        # 确保gpu_mask是numpy数组
+        if not isinstance(gpu_mask, np.ndarray):
+            gpu_mask = gpu_mask.numpy() if hasattr(gpu_mask, 'numpy') else np.array(gpu_mask)
+        
+        # 处理batch维度
+        if len(gpu_mask.shape) == 1:
+            gpu_mask = gpu_mask.reshape(1, -1)
+        
+        batch_size = gpu_mask.shape[0]
+        n_g = gpu_mask.shape[1]
+        
+        # 对每个batch，在选中的GPU上创建/删除副本
+        for k in range(min(batch_size, self.batch_size)):
+            has_replica_change = False
+            expert_owner_gpu = expert_selected // self.exp_per_gpu
+            
+            # 遍历所有GPU，根据mask创建/删除副本
+            for gpu_idx in range(n_g):
+                if gpu_mask[k, gpu_idx] > 0.5:  # 选中该GPU
+                    if expert_owner_gpu != gpu_idx:  # 不能在expert原本所在的GPU上创建副本
+                        if faster:
+                            # 创建副本前检查总副本数限制
+                            current_replicas = np.sum(self.history_expert_gpu[k, :, :])
+                            max_replicas = int(self.number_of_experts * self.number_of_gpus * 0.15)
+                            if current_replicas < max_replicas:
+                                # 切换副本状态（创建或删除）
+                                self.history_expert_gpu[k, expert_selected, gpu_idx] ^= 1
+                                has_replica_change = True
+                        else:
+                            # 非faster模式，直接切换
+                            self.history_expert_gpu[k, expert_selected, gpu_idx] ^= 1
+                            has_replica_change = True
+            
+            # 向量化更新专家节点
+            self._update_expert_nodes_vectorized(k, data, layer_id=layer_id)
+            
+            # 根据是否有副本变化选择更新策略
+            update_gpu_history = False  # layer级别操作不更新GPU历史
+            if has_replica_change:
+                # 有副本变化，需要更新GPU链接和节点
+                # 对于多GPU选择，使用向量化方法更新（更简单）
+                self._update_gpu_links_vectorized(k, data)
+                self._update_gpu_nodes_vectorized(k, data, update_history=update_gpu_history)
+            else:
+                # 没有副本变化，但数据可能变化
+                self._update_gpu_links_vectorized(k, data)
+                self._update_gpu_nodes_vectorized(k, data, update_history=update_gpu_history)
+            
+            self.gpu_nodes = self.expert_load
+            self.expert_nodes = self.current_token
+        
+        new_placement = self.history_expert_gpu.copy()
+        
+        # 恢复全局放置方案
+        self.history_expert_gpu = saved_history
+        if saved_gpu_history:
+            self.gpu_load_history = saved_gpu_history
+        
+        return new_placement
 
     def _update_gpu_links_vectorized(self, k, data):
         """
