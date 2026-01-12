@@ -2,6 +2,12 @@
 """
 准备RL训练：合并数据并更新配置文件
 
+路由数据格式说明：
+- 数据收集：每个layer在每次迭代中都会调用global_policy，收集路由数据
+- 数据格式：每个轨迹是 [train_step, n_e, n_g]，其中train_step对应时间步（不是layer数）
+- 合并后格式：[num_samples, train_step, n_e, n_g]
+- RL训练：每个layer使用一条数据（一个时间步），进行一次RL迭代
+
 用法:
     python3 prepare_rl_training.py [--input_dir <dir>] [--output_path <path>] [--n_e <n_e>] [--n_g <n_g>]
 """
@@ -33,18 +39,11 @@ def update_params(data_path, n_e, n_g, device='cuda:0', batch_size=32, ckpt_path
         content = f.read()
     
     # 修改配置
-    content = re.sub(r"device=\"cpu\"", f'device="{device}"', content)
-    content = re.sub(r"device='cpu'", f"device='{device}'", content)
-    
-    content = re.sub(
-        r"data_path='[^']*'",
-        f"data_path='{data_path}'",
-        content
-    )
-    
+    content = re.sub(r"device=\"[^\"]*\"", f'device="{device}"', content)
+    content = re.sub(r"device='[^']*'", f"device='{device}'", content)
+    content = re.sub(r"data_path='[^']*'", f"data_path='{data_path}'", content)
     content = re.sub(r"n_e=\d+", f"n_e={n_e}", content)
     content = re.sub(r"n_g=\d+", f"n_g={n_g}", content)
-    
     content = re.sub(r"batch_size=\d+", f"batch_size={batch_size}", content)
     
     if ckpt_path:
@@ -54,15 +53,11 @@ def update_params(data_path, n_e, n_g, device='cuda:0', batch_size=32, ckpt_path
         content = re.sub(r"ckpt_path='[^']*'", "ckpt_path=None", content)
         content = re.sub(r'ckpt_path="[^"]*"', "ckpt_path=None", content)
     
-    # 更新 result_path（支持从 None 或任何值更新）
     if result_path:
-        # 先匹配 result_path=None
         content = re.sub(r"result_path=None", f"result_path='{result_path}'", content)
-        # 再匹配 result_path='...' 或 result_path="..."
         content = re.sub(r"result_path='[^']*'", f"result_path='{result_path}'", content)
         content = re.sub(r'result_path="[^"]*"', f'result_path="{result_path}"', content)
     else:
-        # 如果 result_path 为 None，保持原值或设置为 None
         content = re.sub(r"result_path='[^']*'", "result_path=None", content)
         content = re.sub(r'result_path="[^"]*"', "result_path=None", content)
     
@@ -71,7 +66,6 @@ def update_params(data_path, n_e, n_g, device='cuda:0', batch_size=32, ckpt_path
     with open(params_file, 'w') as f:
         f.write(content)
     
-    print(f"已更新 {params_file}")
     return True
 
 def main():
@@ -107,7 +101,7 @@ def main():
         return 1
     
     if merge_data(args.input_dir, args.output_path):
-        print(f"✓ 数据合并成功: {args.output_path}")
+        print(f"✓ 数据合并成功")
     else:
         print(f"✗ 数据合并失败")
         return 1
@@ -117,8 +111,6 @@ def main():
     print(f"   数据路径: {args.output_path}")
     print(f"   模型配置: n_e={args.n_e}, n_g={args.n_g}")
     print(f"   训练配置: device={args.device}, batch_size={args.batch_size}")
-    print(f"   Checkpoint: {args.ckpt_path if args.ckpt_path else 'None (从头训练)'}")
-    print(f"   结果路径: {args.result_path}")
     
     if update_params(args.output_path, args.n_e, args.n_g, args.device, args.batch_size,
                      args.ckpt_path, args.result_path):
@@ -130,12 +122,8 @@ def main():
     print(f"\n" + "=" * 60)
     print("准备完成！")
     print("=" * 60)
-    print(f"\n下一步：")
-    print(f"  运行训练脚本:")
-    print(f"    cd {FASTMOE_RLOPT_ROOT}/fmoe")
-    print(f"    python3 PPOwithValue.py")
-    print(f"\n或者使用训练脚本:")
-    print(f"    {FASTMOE_RLOPT_ROOT}/scripts/train_rl_from_collected_data.sh")
+    print(f"\n下一步：运行训练")
+    print(f"  cd {FASTMOE_RLOPT_ROOT}/fmoe && python3 PPOwithValue.py")
     print()
     
     return 0

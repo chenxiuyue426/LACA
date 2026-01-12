@@ -41,6 +41,10 @@ def generate_megatron_gate_hook(layer_idx, num_expert_global):
             num_expert_global,
             balance_strategy,
         )
+        # PIPELINE OPTIMIZATION: 设置gate的layer_id属性，用于流水线优化
+        if gate_context is not None and hasattr(gate_context, 'gate'):
+            gate_context.gate.layer_id = layer_idx
+            gate_context.gate._layer_id = layer_idx
 
     return megatron_gate_hook
 

@@ -703,9 +703,10 @@ class Simulate_Env:
                 if gpu_mask[k, gpu_idx] > 0.5:  # 选中该GPU
                     if expert_owner_gpu != gpu_idx:  # 不能在expert原本所在的GPU上创建副本
                         if faster:
+                            # DIAGNOSIS FIX: 放宽总副本数限制（从15%增加到30%），允许更多副本创建
                             # 创建副本前检查总副本数限制
                             current_replicas = np.sum(self.history_expert_gpu[k, :, :])
-                            max_replicas = int(self.number_of_experts * self.number_of_gpus * 0.15)
+                            max_replicas = int(self.number_of_experts * self.number_of_gpus * 0.30)  # 从0.15增加到0.30
                             if current_replicas < max_replicas:
                                 # 切换副本状态（创建或删除）
                                 self.history_expert_gpu[k, expert_selected, gpu_idx] ^= 1

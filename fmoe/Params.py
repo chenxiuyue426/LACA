@@ -46,33 +46,34 @@ configs = types.SimpleNamespace(
     # 预训练权重迁移配置（注意：这是预训练的routing predictor，不是RL模型）
     use_pretrained_predictor=True,  # 是否使用预训练predictor权重初始化EXPERT_ACTOR的LSTM部分（推荐True，有助于快速收敛）
     pretrained_predictor_path='./saved_models/routing_predictor_v4/best_model.pth',  # 预训练routing predictor权重路径（这是预测器模型，不是RL模型）
-    data_path='/root/workspace/fastmoe/gates_data/bert_fastmoe_rlopt/routing_data.merged.npy',
+    data_path='/root/workspace/fastmoe/gates_data/bert_fastmoe_rlopt_64B_32E/routing_data.merged.npy',
     ckpt_path=None,  # 从头训练：设置为None，不使用之前的RL模型checkpoint。如果想继续之前的训练，设置为checkpoint目录路径
     save_path='saved_finetune',  # 模型保存路径（训练过程中保存的新模型）
-    result_path='RL_pretrain_from_collected',  # 结果保存路径（训练过程中保存的新模型）
+    result_path='/root/workspace/fastmoe-RLopt/saved_network/RL_pretrain_from_collected',  # 结果保存路径（训练过程中保存的新模型）bert: RL_pretrain_from_collected
     use_data=True,
     max_epochs=30,  # 增加训练轮数以提升收敛，找到更优策略
-    batch_size=64,  # 与MoE训练的micro-batch-size保持一致（脚本中batch_size=64
+    batch_size=32,  # 与MoE训练的micro-batch-size保持一致（脚本中batch_size=32
     prob_random=0.15,  # IMPROVED: 从0.1增加到0.15，增加随机探索，帮助策略跳出局部最优
     prob_faster=0.1,
     max_updates=2000,
-    lr=1.5e-4,  # 进一步降低学习率以提高训练稳定性，减少reward波动
+    lr=5e-5,  # STABILITY FIX: 进一步降低学习率（从1e-4到5e-5），提高训练稳定性，防止loss波动
     decayflag=True,
-    decay_step_size=30,
-    decay_ratio=0.95,
-    epsilon=1,  # epsilon=1表示总是使用采样（sample），而不是greedy（argmax），确保充分探索
+    decay_step_size=50,  # DIAGNOSIS FIX: 增加衰减步数（从30到50），减缓学习率衰减
+    decay_ratio=0.98,  # DIAGNOSIS FIX: 提高衰减比例（从0.95到0.98），更慢的衰减
+    epsilon=0.2,  # STABILITY FIX: 降低探索率（从0.3到0.2），减少随机性，提高稳定性
     FLOPS=330e12,  # RTX 4090 FP16 Tensor Core (原: 46e12 FP32，已更新以匹配运行脚本)
     gpu_per_node=4,
     gamma=0.9,  # CRITICAL FIX: 从0.7增加到0.9，考虑长期影响，特别是对于跨迭代优化场景
     beta_balance=0.05,  # 进一步降低负载均衡权重，以突出speedup信号
     beta_reducecom=0.1,  # 进一步降低通信减少权重，以突出speedup信号
     beta_speedup=5,  # 大幅增加speedup权重（主要目标），让策略更专注于性能提升
-    beta_replicas=0.1,  # 增加副本相关权重（包括创建奖励和惩罚），鼓励策略创建副本
-    k_epochs=10,  # 降低更新轮数以避免过度更新，提高训练稳定性
-    eps_clip=0.2,
-    vloss_coef=2,  # 增加value loss权重以稳定value function
+    beta_replicas=0.1,  # STABILITY FIX: 增加replica权重（从0.05到0.1），鼓励副本创建，提高speedup
+    beta_load_matching=5.0,  # STRATEGY FIX: 大幅增加负载匹配reward权重（从2.0到5.0），强化策略信号
+    k_epochs=3,  # STABILITY FIX: 进一步降低更新轮数（从5到3），减少过度更新，防止loss波动
+    eps_clip=0.1,  # STABILITY FIX: 进一步降低clip参数（从0.15到0.1），更保守的更新，防止策略突变
+    vloss_coef=0.3,  # STABILITY FIX: 进一步降低value loss权重（从0.5到0.3），减少value loss的影响
     ploss_coef=2,
-    entloss_coef=0.3,  # 增加探索系数，帮助策略跳出局部最优，找到更优的副本放置方案
+    entloss_coef=0.3,  # STABILITY FIX: 降低探索系数（从0.5到0.3），减少过度探索导致的波动
     finetune_step=5,
     num_mlp_layers_critic=2,
     # GNN配置参数（替代硬编码的魔法数字）
@@ -88,18 +89,13 @@ configs = types.SimpleNamespace(
     gnn_topk_threshold_ratio=0.1,  # 阈值比例（自适应/阈值策略下，相对于最大权重的比例，默认0.1）
     gnn_topk_min_neighbors=1,  # 最小邻居数（自适应策略下，确保至少选择N个邻居，默认1）
     gnn_topk_use_attention=False,  # 是否使用注意力机制替代简单的Top-K（默认False）
-    # GPU多选择配置
-    gpu_multi_selection=True,  # 是否启用多GPU选择（一次可以在多个GPU上创建副本）
-    gpu_selection_mode='bernoulli',  # GPU选择模式：'bernoulli'（独立Bernoulli分布）或'topk'（Top-K采样）
-    gpu_selection_topk=4,  # Top-K模式下的K值（选择概率最高的K个GPU）
-    gpu_selection_threshold=0.3,  # Bernoulli模式下的概率阈值（概率>阈值则选择该GPU）
     # RL Worker配置参数（防止阻塞）
     rl_worker_timeout=0.1,  # RL worker队列获取超时时间（秒，默认0.1秒）
     rl_request_timeout=0.01,  # 主进程请求RL结果的超时时间（秒，默认0.01秒，非常短以保持训练流畅）
     # 决策质量评估和反馈机制配置
     decision_logging_enabled=True,  # 是否启用决策日志记录（默认True）
     decision_log_path=None,  # 决策日志保存路径（None则使用默认路径：gates_data/decision_logs/）
-    decision_log_save_interval=100,  # 每N条决策保存一次日志（默认100）
+    decision_log_save_interval=10,  # 每N条决策保存一次日志（默认100）
     # 实时性能监控配置
     performance_monitoring_enabled=True,  # 是否启用性能监控（默认True）
     performance_latency_threshold=1.0,  # 延迟告警阈值（秒，默认1.0秒）

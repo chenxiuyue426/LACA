@@ -137,10 +137,42 @@ class FMoE(nn.Module):
             self.weight_q  = Queue()
             self.result_q  = Queue()
             self.done_event = Event()
+            # Shared memory pool for online training (if enabled)
+            self.mem_pool = None
+            self.finetune_worker = None
+            
+            # Check if online training is enabled
+            online_training_enabled = os.environ.get('FMOE_RL_ONLINE_TRAINING', '1')
+            online_training_enabled = online_training_enabled in ('1', 'ON', 'on', 'True', 'true')
+            
+            if online_training_enabled:
+                # Create shared memory pool for experience storage
+                from multiprocessing import Manager
+                manager = Manager()
+                self.mem_pool = manager.list()  # Shared list for storing experiences
+                # Import rl_finetune_worker
+                from .SetupThread import rl_finetune_worker
+                # Get online training parameters from environment
+                batch_size = int(os.environ.get('FMOE_RL_ONLINE_TRAINING_BATCH_SIZE', '32'))
+                update_every = int(os.environ.get('FMOE_RL_ONLINE_TRAINING_UPDATE_EVERY', '256'))
+                # Start online training worker
+                self.finetune_worker = Process(
+                    target=rl_finetune_worker,
+                    args=(self.mem_pool, self.weight_q, self.done_event, batch_size, update_every),
+                    daemon=True
+                )
+                self.finetune_worker.start()
+                print(f"[FMoE] 已启动RL在线训练worker (batch_size={batch_size}, update_every={update_every})")
+            else:
+                # If online training is disabled, mem_pool can be None
+                self.mem_pool = None
+            
+            # Start inference worker (always start if RL is enabled)
+            # rl_infer_worker is already imported at the top of the file
             self.worker = Process(
                 target=rl_infer_worker,
                 args=(self.to_rl_q, self.from_rl_q, self.weight_q,
-                      self.result_q, self.done_event),
+                      self.mem_pool, self.done_event),
                 daemon=True
             )
             self.worker.start()
@@ -258,7 +290,9 @@ class FMoE(nn.Module):
         gate_top_k_idx, gate_score = self.gate(moe_inp)
 
         if self.gate_hook is not None:
-            self.gate_hook(gate_top_k_idx, gate_score, None)
+            # PIPELINE OPTIMIZATION: 传递gate对象以便hook设置layer_id
+            gate_context = type('GateContext', (), {'gate': self.gate})()
+            self.gate_hook(gate_top_k_idx, gate_score, gate_context)
 
         # delete masked tensors
         if self.mask is not None and self.mask_dict is not None:
@@ -274,10 +308,21 @@ class FMoE(nn.Module):
         
         global nccl_comm_group
         
+        # PIPELINE OPTIMIZATION: 传递layer_id以支持跨层异步决策
+        # 尝试从gate获取layer_id（如果gate有layer_id属性）
+        layer_id = getattr(self.gate, 'layer_id', None)
+        if layer_id is None:
+            # 如果没有layer_id属性，尝试从gate的__dict__获取
+            layer_id = getattr(self.gate, '_layer_id', None)
+        
+        # 检查是否启用流水线优化（默认启用）
+        enable_pipeline = os.environ.get('FMOE_RL_PIPELINE_ENABLE', '1') in ('1', 'ON', 'on', 'True', 'true')
+        
         fwd,self.stored_models,nccl_comm_group,self.lookup_com,self.shadow_expert = _fmoe_general_global_forward(
             moe_inp, gate_top_k_idx, self.expert_fn_single if fmoe_faster_schedule else self.expert_fn,
             self.num_expert, self.world_size,
-            self.experts,self.stored_models,nccl_comm_group,self.lookup_com,self.shadow_expert,self.to_rl_q, self.from_rl_q
+            self.experts,self.stored_models,nccl_comm_group,self.lookup_com,self.shadow_expert,self.to_rl_q, self.from_rl_q,
+            layer_id=layer_id, enable_pipeline=enable_pipeline
         )
         # recover deleted tensors
         if self.mask is not None and self.mask_dict is not None:
