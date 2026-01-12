@@ -44,23 +44,32 @@ def rl_infer_worker(to_rl_q, from_rl_q, weight_q, mem_pool, done_event, timeout=
     
     # Allow overriding ckpt_path from environment variable (for BERT training)
     # Priority: environment variable > configs.ckpt_path
-    rl_ckpt_path = os.environ.get('FMOE_RL_CHECKPOINT_PATH', None)
-    if rl_ckpt_path is None:
-        rl_ckpt_path = configs.ckpt_path
+    # 检查是否禁用checkpoint加载（从头开始训练）
+    load_checkpoint = os.environ.get('FMOE_RL_LOAD_CHECKPOINT', '0')
+    load_checkpoint = load_checkpoint in ('1', 'ON', 'on', 'True', 'true')
     
-    if rl_ckpt_path is not None and rl_ckpt_path.strip():
-        expert_ckpt_path = os.path.join(rl_ckpt_path, "policy_expert.pth")
-        gpu_ckpt_path = os.path.join(rl_ckpt_path, "policy_gpu.pth")
-        if os.path.exists(expert_ckpt_path) and os.path.exists(gpu_ckpt_path):
-            expert_ckpt = torch.load(expert_ckpt_path, map_location='cpu')
-            gpu_ckpt = torch.load(gpu_ckpt_path, map_location='cpu')
-            ppo.expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
-            ppo.gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
-            ppo.old_expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
-            ppo.old_gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
-            print(f"[RL Worker] 已加载离线训练的RL模型: {rl_ckpt_path}")
+    if load_checkpoint:
+        rl_ckpt_path = os.environ.get('FMOE_RL_CHECKPOINT_PATH', None)
+        if rl_ckpt_path is None:
+            rl_ckpt_path = configs.ckpt_path
+        
+        if rl_ckpt_path is not None and rl_ckpt_path.strip():
+            expert_ckpt_path = os.path.join(rl_ckpt_path, "policy_expert.pth")
+            gpu_ckpt_path = os.path.join(rl_ckpt_path, "policy_gpu.pth")
+            if os.path.exists(expert_ckpt_path) and os.path.exists(gpu_ckpt_path):
+                expert_ckpt = torch.load(expert_ckpt_path, map_location='cpu')
+                gpu_ckpt = torch.load(gpu_ckpt_path, map_location='cpu')
+                ppo.expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
+                ppo.gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
+                ppo.old_expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
+                ppo.old_gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
+                print(f"[RL Worker] 已加载离线训练的RL模型: {rl_ckpt_path}")
+            else:
+                print(f"[RL Worker] 警告: RL checkpoint路径不存在: {rl_ckpt_path}，将使用未训练的模型")
         else:
-            print(f"[RL Worker] 警告: RL checkpoint路径不存在: {rl_ckpt_path}，将使用未训练的模型")
+            print(f"[RL Worker] 未设置checkpoint路径，将使用未训练的模型（从头开始）")
+    else:
+        print(f"[RL Worker] 从头开始训练RL策略（不加载checkpoint）")
     
     # Simulate_Env needs global expert count, not local
     # data passed to reset has shape (1, num_expert * world_size, world_size)
@@ -228,25 +237,34 @@ def rl_finetune_worker(mem_pool, weight_q, done_event,
     
     # Allow overriding ckpt_path from environment variable (for BERT training)
     # Priority: environment variable > configs.ckpt_path
-    rl_ckpt_path = os.environ.get('FMOE_RL_CHECKPOINT_PATH', None)
-    if rl_ckpt_path is None:
-        rl_ckpt_path = configs.ckpt_path
+    # 检查是否禁用checkpoint加载（从头开始训练）
+    load_checkpoint = os.environ.get('FMOE_RL_LOAD_CHECKPOINT', '0')
+    load_checkpoint = load_checkpoint in ('1', 'ON', 'on', 'True', 'true')
     
-    if rl_ckpt_path is not None and rl_ckpt_path.strip():
-        expert_ckpt_path = os.path.join(rl_ckpt_path, "policy_expert.pth")
-        gpu_ckpt_path = os.path.join(rl_ckpt_path, "policy_gpu.pth")
-        if os.path.exists(expert_ckpt_path) and os.path.exists(gpu_ckpt_path):
-            expert_ckpt = torch.load(expert_ckpt_path)
-            gpu_ckpt = torch.load(gpu_ckpt_path)
-            ppo.expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
-            ppo.gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
-            ppo.gpu_optimizer.load_state_dict(gpu_ckpt["optimizer_state_dict"])
-            ppo.old_expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
-            ppo.old_gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
-            ppo.expert_optimizer.load_state_dict(expert_ckpt["optimizer_state_dict"])
-            print(f"[RL Finetune Worker] 已加载离线训练的RL模型: {rl_ckpt_path}")
+    if load_checkpoint:
+        rl_ckpt_path = os.environ.get('FMOE_RL_CHECKPOINT_PATH', None)
+        if rl_ckpt_path is None:
+            rl_ckpt_path = configs.ckpt_path
+        
+        if rl_ckpt_path is not None and rl_ckpt_path.strip():
+            expert_ckpt_path = os.path.join(rl_ckpt_path, "policy_expert.pth")
+            gpu_ckpt_path = os.path.join(rl_ckpt_path, "policy_gpu.pth")
+            if os.path.exists(expert_ckpt_path) and os.path.exists(gpu_ckpt_path):
+                expert_ckpt = torch.load(expert_ckpt_path)
+                gpu_ckpt = torch.load(gpu_ckpt_path)
+                ppo.expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
+                ppo.gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
+                ppo.gpu_optimizer.load_state_dict(gpu_ckpt["optimizer_state_dict"])
+                ppo.old_expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
+                ppo.old_gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
+                ppo.expert_optimizer.load_state_dict(expert_ckpt["optimizer_state_dict"])
+                print(f"[RL Finetune Worker] 已加载离线训练的RL模型: {rl_ckpt_path}")
+            else:
+                print(f"[RL Finetune Worker] 警告: RL checkpoint路径不存在: {rl_ckpt_path}，将使用未训练的模型")
         else:
-            print(f"[RL Finetune Worker] 警告: RL checkpoint路径不存在: {rl_ckpt_path}，将使用未训练的模型")
+            print(f"[RL Finetune Worker] 未设置checkpoint路径，将使用未训练的模型（从头开始）")
+    else:
+        print(f"[RL Finetune Worker] 从头开始训练RL策略（不加载checkpoint）")
     
     # ASYNC TRAINING: RL训练与MoE训练完全异步执行，不阻塞主训练流程
     # 使用独立的训练循环，定期从mem_pool采样并更新模型
