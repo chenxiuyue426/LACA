@@ -30,15 +30,49 @@ def create_new_comm(select_ranks, com_id, t):
     We add a barrier here to ensure synchronization across all ranks.
     """
     import torch.distributed as dist
-    # CRITICAL FIX: Add barrier to ensure all processes synchronize before creating new communicator
+    import time
+    import threading
+    
+    def barrier_with_timeout(timeout_seconds=10.0):
+        """Barrier with timeout to avoid infinite blocking"""
+        if not dist.is_initialized():
+            return True
+        
+        barrier_done = threading.Event()
+        barrier_error = [None]
+        
+        def barrier_thread():
+            try:
+                dist.barrier()
+                barrier_done.set()
+            except Exception as e:
+                barrier_error[0] = e
+                barrier_done.set()
+        
+        thread = threading.Thread(target=barrier_thread, daemon=True)
+        thread.start()
+        
+        if barrier_done.wait(timeout=timeout_seconds):
+            if barrier_error[0] is not None:
+                if dist.get_rank() == 0:
+                    print(f"[create_new_comm] Warning: barrier failed: {barrier_error[0]}", flush=True)
+                return False
+            return True
+        else:
+            # Timeout
+            if dist.get_rank() == 0:
+                print(f"[create_new_comm] Warning: barrier timeout after {timeout_seconds} seconds, continuing anyway", flush=True)
+            return False
+    
+    # CRITICAL FIX: Add barrier with timeout to ensure all processes synchronize before creating new communicator
     # This prevents deadlock when using ncclCommSplit, which requires synchronous calls
-    if dist.is_initialized():
-        dist.barrier()
+    barrier_with_timeout(timeout_seconds=10.0)
+    
     comm = get_torch_default_comm()
     fmoe_cuda.ensure_nccl_1(comm, select_ranks, com_id, t, node_rank)
+    
     # Second barrier after creation to ensure all processes complete before continuing
-    if dist.is_initialized():
-        dist.barrier()
+    barrier_with_timeout(timeout_seconds=10.0)
 
 def get_moe_group():
     return _moe_group
@@ -157,6 +191,7 @@ class MOEScatter(Function):
             )
         else:
             local_grad_in = global_grad_in
+
         grad_in = _local_gather(local_grad_in, pos, inp_batch_size)
         return grad_in, None, None, None, None, None
 
@@ -199,6 +234,7 @@ class MOEGather(Function):
         pos, local_expert_count, global_expert_count = ctx.saved_tensors
         fwd_batch_size, world_size = ctx.moe_args
         grad_out_buf = _local_scatter(grad_out.contiguous(), pos)
+
         if world_size > 1:
             global_grad_out_buf = fmoe_cuda.global_scatter(
                 grad_out_buf,
@@ -209,6 +245,7 @@ class MOEGather(Function):
             )
         else:
             global_grad_out_buf = grad_out_buf
+
         return global_grad_out_buf, None, None, None, None, None
 
 

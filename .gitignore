@@ -1,3 +1,63 @@
+# 训练好的模型权重 / checkpoints
+scripts/
 saved_models/
+saved_network/
+saved_finetune/
+saved_finetune_*/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
 fmoe/saved_network
 fmoe/saved_finetune
+
+# 原始或处理后的数据集
+data/
+datasets/
+*.csv
+*.json
+*.parquet
+*.h5
+*.hdf5
+*.npz
+*.npy
+
+# 中间结果
+logs/
+outputs/
+dumps/
+*.log
+*.out
+*.err
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# 含密钥的配置文件
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+*.token
+secrets/
+credentials/
+config.local.*
+*.secret
+*.password
+
+# 其他临时文件
+*.swp
+*.swo
+*~
+.DS_Store
+.vscode/
+.idea/
+*.ipynb_checkpoints

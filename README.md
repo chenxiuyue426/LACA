@@ -1,157 +1,250 @@
-<img height='60px' src='doc/logo/rect.png'/>
+# LACA: Learning-based Adaptive Communication-Aware Routing for MoE
 
-[Release note](doc/release-note.md)
-| [中文文档](doc/readme-cn.md)
-| [Slack workspace](https://join.slack.com/t/fastmoe/shared_invite/zt-mz0ai6ol-ggov75D62YsgHfzShw8KYw)
+LACA (Learning-based Adaptive Communication-Aware) is a reinforcement learning-based routing and scheduling system for Mixture of Experts (MoE) models. The system uses Proximal Policy Optimization (PPO) algorithm to optimize the training and inference performance of large-scale MoE models through intelligent expert routing and GPU scheduling strategies.
 
-## Introduction
+## Core Features
 
-An easy-to-use and efficient system to support the Mixture of Experts (MoE) 
-model for PyTorch. 
+### 1. Reinforcement Learning-Driven Routing Decisions
+- **PPO Algorithm**: Uses Proximal Policy Optimization (PPO) for policy learning, balancing exploration and exploitation
+- **Dual-Agent Architecture**: 
+  - **Expert Routing Agent**: Determines token-to-expert assignment
+  - **GPU Scheduling Agent**: Optimizes expert replica placement strategy across GPUs
+
+### 2. Temporal-Aware Routing Prediction
+- **LSTM Routing Predictor**: Uses Long Short-Term Memory networks to predict future routing distributions
+- **Pretrained Weight Transfer**: Supports transferring pretrained routing predictor weights to RL agents for faster convergence
+- **Cross-Iteration Learning**: Supports temporal information learning across training iterations
+
+### 3. Graph Neural Network Feature Extraction
+- **Expert Node Features**: Extracts key features such as expert load and communication overhead
+- **GPU Node Features**: Extracts GPU features including computational capacity, queue length, and communication bandwidth
+- **Graph Structure Modeling**: Uses GNN to model the topology relationships between experts and GPUs
+
+### 4. Adaptive Expert Replica Management
+- **Dynamic Replica Creation**: Dynamically creates expert replicas based on load conditions
+- **Load Balancing**: Intelligently distributes expert replicas across different GPUs for load balancing
+- **Communication Optimization**: Minimizes cross-GPU communication overhead to improve overall performance
+
+### 5. Scalability Support
+- **Multi-Scale Configuration**: Supports different configurations of expert numbers and GPU counts
+- **Bandwidth-Aware**: Supports different network bandwidth configurations (100GB/s, 200GB/s, 300GB/s, etc.)
+- **Layer-Level Placement**: Supports independent placement strategies for different layers in MoE models
+
+## System Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                  LACA System Architecture                  │
+├─────────────────────────────────────────────────────────┤
+│                                                           │
+│  ┌──────────────┐      ┌──────────────┐                │
+│  │  Routing     │      │   RL Agent   │                │
+│  │  Predictor   │─────▶│   (PPO)      │                │
+│  │  (LSTM)      │      └──────────────┘                │
+│  └──────────────┘             │                         │
+│         │                      ▼                         │
+│         │            ┌──────────────────┐                │
+│         │            │ Expert Routing   │                │
+│         │            │ GPU Scheduling   │                │
+│         │            │   Decisions      │                │
+│         │            └──────────────────┘                │
+│         │                      │                         │
+│         └──────────────────────┼─────────────────────────┤
+│                                ▼                         │
+│                    ┌────────────────────────┐          │
+│                    │   FastMoE Execution     │          │
+│                    │  (Expert Compute +      │          │
+│                    │   Communication)        │          │
+│                    └────────────────────────┘          │
+│                                │                         │
+│                                ▼                         │
+│                    ┌────────────────────────┐          │
+│                    │ Performance Metrics &   │          │
+│                    │      Rewards           │          │
+│                    │ (Latency, Load Balance)│          │
+│                    └────────────────────────┘          │
+└─────────────────────────────────────────────────────────┘
+```
 
 ## Installation
 
 ### Prerequisites
 
-PyTorch with CUDA is required. The repository is currently tested with PyTorch
-v1.10.0 and CUDA 11.3, with designed compatibility to older and newer versions.
+- Python >= 3.8
+- PyTorch >= 1.7.2 (recommended 1.10.0+)
+- CUDA >= 10.0 (recommended 11.3+)
+- NCCL >= 2.7.5 (for distributed training)
 
-The minimum version of supported PyTorch is `1.7.2` with CUDA `10`. However,
-there are a few known issues that requires manual modification of FastMoE's
-code with specific older dependents.
+### Installation Steps
 
-If the distributed expert feature is enabled, NCCL with P2P communication
-support, typically versions `>=2.7.5`, is needed. 
-
-### Installing
-
-FastMoE contains a set of PyTorch customized opearators, including both C and
-Python components. Use `python setup.py install` to easily install and enjoy
-using FastMoE for training.
-
-A step-by-step tutorial for the installation procedure can be found [here](doc/installation-guide.md).
-
-The distributed expert feature is enabled by default. If you want to disable
-it, pass environment variable `USE_NCCL=0` to the setup script.
-
-Note that an extra NCCL developer package is needed, which has to be consistent
-with your PyTorch's NCCL version, which can be inspected by running
-`torch.cuda.nccl.version()`. The 
-[official PyTorch docker image](https://hub.docker.com/r/pytorch/pytorch) is
-recommended, as the environment is well-setup there. Otherwise, you can access
-the [download link of all NCCL
-versions](https://developer.nvidia.com/nccl/nccl-legacy-downloads) to download
-the NCCL package that is suitable for you.
-
-## Usage 
-
-### FMoEfy a Transformer model
-
-Transformer is currently one of the most popular models to be extended by MoE. Using
-FastMoE, a Transformer-based model can be extended as MoE by an one-key plugin
-shown as follow.
-
-For example, when using [Megatron-LM](https://github.com/nvidia/megatron-lm),
-using the following lines can help you easily scale up the MLP layers to
-multiple experts.
-
-```python
-model = ...
-
-from fmoe.megatron import fmoefy
-model = fmoefy(model, fmoe_num_experts=<number of experts per worker>)
-
-train(model, ...)
+1. Clone the repository:
+```bash
+git clone <repository-url>
+cd LACA
 ```
 
-A detailed tutorial to _moefy_ Megatron-LM can be found
-[here](examples/megatron).
+2. Install dependencies:
+```bash
+pip install -r requirements.txt
+```
 
-### Using FastMoE as a PyTorch module
+3. Build CUDA extensions:
+```bash
+python setup.py install
+```
 
-An example MoE transformer model can be seen in the
-[Transformer-XL](examples/transformer-xl) example. The easist way is to replace
-the MLP layer by the `FMoE` layers.
+To disable distributed expert features, set the environment variable:
+```bash
+USE_NCCL=0 python setup.py install
+```
 
-### Using FastMoE in Parallel
+## Quick Start
 
-FastMoE supports multiple ways of parallel training. See [a comprehensive
-document for parallelism](doc/parallelism) for details. Below shows the two
-simplest ways of using FastMoE in parallel.
+### 1. Train Routing Predictor (Optional)
 
-#### Data Parallel
+First, train the LSTM routing predictor to predict future routing distributions:
 
-In FastMoE's data parallel mode, both the gate and the experts are replicated on each worker. 
-The following figure shows the forward pass of a 3-expert MoE with 2-way data parallel.
+```bash
+cd scripts
+python train_routing_predictor.py \
+    --data_dir /path/to/routing_data \
+    --output_dir ./saved_models \
+    --seq_len 10 \
+    --pred_len 5 \
+    --epochs 50 \
+    --batch_size 64
+```
 
-<p align="center">
-<img src="doc/parallelism/fastmoe_data_parallel.png" width="600">
-</p>
+### 2. Prepare RL Training Data
 
-For data parallel, no extra coding is needed. FastMoE works seamlessly with PyTorch's `DataParallel` or `DistributedDataParallel`.
-The only drawback of data parallel is that the number of experts is constrained by each worker's memory.
+Generate or prepare offline data for RL training:
 
-#### Expert Parallel (also called Model Parlallel in some previous versions)
+```bash
+python generate_synthetic_data.py \
+    --num_experts 32 \
+    --num_gpus 32 \
+    --output_path ./data/routing_data.npy
+```
 
-In FastMoE's expert parallel mode, the gate network is still replicated on each worker but
-experts are placed separately across workers.
-Thus, by introducing additional communication cost, FastMoE enjoys a large expert pool whose size is proportional to the number of workers.
+### 3. Train RL Agent
 
-The following figure shows the forward pass of a 6-expert MoE with 2-way model parallel. Note that experts 1-3 are located in worker 1 while experts 4-6 are located in worker 2.
+Train routing and scheduling policies using the PPO algorithm:
 
-<p align="center">
-<img src="doc/parallelism/fastmoe_expert_parallel.png" width="600">
-</p>
+```bash
+python prepare_rl_training.py \
+    --config_path ./configs/rl_config.yaml \
+    --data_path ./data/routing_data.npy \
+    --save_path ./saved_network
+```
 
-FastMoE's expert parallel requires sophiscated parallel strategies that neither
-PyTorch nor Megatron-LM provided when FastMoE was created. The
-`fmoe.DistributedGroupedDataParallel` module is introduced to replace PyTorch's
-DDP module.
+### 4. Scalability Experiments
 
-#### Faster Performance Features
+Run scalability experiments at different scales:
 
-From a PPoPP'22 paper, _FasterMoE: modeling and optimizing training of
-large-scale dynamic pre-trained models_, we have adopted techniques to make
-FastMoE's model parallel much more efficient.
+```bash
+# Run a single experiment
+bash scripts/run_single_scalability_experiment.sh
 
-These optimizations are named as **Faster Performance Features**, and can be
-enabled via several environment variables. Their usage and constraints are
-detailed in [a separate document](doc/fastermoe).
+# Run all scalability experiments
+bash scripts/run_all_scalability_experiments.sh
+```
+
+## Configuration
+
+Main configuration parameters are defined in `fmoe/Params.py`, including:
+
+### Model Configuration
+- `n_e`: Number of experts
+- `n_g`: Number of GPUs
+- `num_moe_layers`: Number of MoE layers
+- `expert_size`: Expert model size
+
+### Training Configuration
+- `max_epochs`: Maximum training epochs
+- `batch_size`: Batch size
+- `lr`: Learning rate
+- `ppo_trajectory_length`: PPO trajectory length
+
+### Reward Configuration
+- `beta_speedup`: Speedup reward weight
+- `beta_balance`: Load balancing reward weight
+- `beta_reducecom`: Communication reduction reward weight
+- `beta_replicas`: Replica reward weight
+
+### Network Configuration
+- `intra_nodebd`: Intra-node bandwidth
+- `inter_nodebd`: Inter-node bandwidth
+- `gpu_per_node`: Number of GPUs per node
+
+## Main Modules
+
+### `fmoe/PPOwithValue.py`
+Core implementation of the PPO algorithm, including:
+- Policy network (Actor)
+- Value network (Critic)
+- PPO update logic
+- Experience replay buffer
+
+### `fmoe/Simulate_Env.py`
+Simulation environment implementation, including:
+- Expert load simulation
+- GPU queue management
+- Communication overhead calculation
+- Reward function calculation
+
+### `fmoe/agent_utils.py`
+Agent utility functions, including:
+- Action selection strategies
+- Feature extraction and aggregation
+- GPU node updates
+
+### `fmoe/models/routing_predictor.py`
+LSTM routing predictor implementation
+
+### `scripts/`
+Collection of training and evaluation scripts
+
+## Experimental Results
+
+LACA has been validated for scalability under multiple configurations:
+
+- **Number of Experts**: 32, 64
+- **Number of GPUs**: 32, 64
+- **Network Bandwidth**: 100GB/s, 200GB/s, 300GB/s
+
+Experimental results are saved in `saved_finetune_scalability_*` directories.
+
+## Visualization Tools
+
+The project provides several visualization tools:
+
+- `visualize_training.py`: Visualize training process
+- `plot_convergence_curve.py`: Plot convergence curves
+- `visualize_long_term_predictions.py`: Visualize long-term prediction results
 
 ## Citation
 
-For the core FastMoE system.
+If you use LACA, please cite:
 
-```
-@article{he2021fastmoe,
-      title={FastMoE: A Fast Mixture-of-Expert Training System}, 
-      author={Jiaao He and Jiezhong Qiu and Aohan Zeng and Zhilin Yang and Jidong Zhai and Jie Tang},
-      journal={arXiv preprint arXiv:2103.13262},
-      year={2021}
+```bibtex
+@article{laca2024,
+  title={LACA: Learning-based Adaptive Communication-Aware Routing for MoE},
+  author={Your Name},
+  journal={Conference/Journal Name},
+  year={2024}
 }
 ```
 
-For the [faster performance features](doc/fastermoe).
+## License
 
-```
-@inproceedings{he2022fastermoe,
-    author = {He, Jiaao and Zhai, Jidong and Antunes, Tiago and Wang, Haojie and Luo, Fuwen and Shi, Shangfeng and Li, Qin},
-    title = {FasterMoE: Modeling and Optimizing Training of Large-Scale Dynamic Pre-Trained Models},
-    year = {2022},
-    isbn = {9781450392044},
-    publisher = {Association for Computing Machinery},
-    address = {New York, NY, USA},
-    url = {https://doi.org/10.1145/3503221.3508418},
-    doi = {10.1145/3503221.3508418},
-    booktitle = {Proceedings of the 27th ACM SIGPLAN Symposium on Principles and Practice of Parallel Programming},
-    pages = {120–134},
-    numpages = {15},
-    keywords = {parallelism, distributed deep learning, performance modeling},
-    location = {Seoul, Republic of Korea},
-    series = {PPoPP '22}
-}
-```
+This project is open source under the Apache-2.0 license.
 
-## Troubleshootings / Discussion
+## Acknowledgments
 
-If you have any problem using FastMoE, or you are interested in getting involved in developing FastMoE, feel free to join [our slack channel](https://join.slack.com/t/fastmoe/shared_invite/zt-mz0ai6ol-ggov75D62YsgHfzShw8KYw).
+LACA is built on top of the [FastMoE](https://github.com/laekov/fastmoe) framework. We thank the FastMoE team for their open-source contributions.
+
+## Contact
+
+For questions or suggestions, please contact us via:
+- Submit an Issue
+- Send an email

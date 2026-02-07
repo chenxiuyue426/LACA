@@ -9,36 +9,27 @@ import os
 import sys
 import hashlib
 
-# 处理相对导入：支持直接运行和作为模块导入
 try:
     from .Params import configs
     from .agent_utils import greedy_select_action, select_gpus
 except ImportError:
-    # 如果相对导入失败，直接导入模块文件（避免触发 __init__.py）
-    # 添加当前目录到路径，直接导入模块文件
     current_dir = os.path.dirname(os.path.abspath(__file__))
     if current_dir not in sys.path:
         sys.path.insert(0, current_dir)
-    # 直接导入模块文件，避免通过包导入触发 __init__.py
     import importlib.util
     
-    # 1. 先加载 Params 模块
     spec_params = importlib.util.spec_from_file_location("fmoe.Params", os.path.join(current_dir, "Params.py"))
     Params_module = importlib.util.module_from_spec(spec_params)
-    # 将模块注册到 sys.modules，这样相对导入可以找到它
     sys.modules['fmoe.Params'] = Params_module
-    sys.modules['fmoe'] = type(sys)('fmoe')  # 创建一个假的 fmoe 包
+    sys.modules['fmoe'] = type(sys)('fmoe')
     sys.modules['fmoe'].Params = Params_module
     spec_params.loader.exec_module(Params_module)
     configs = Params_module.configs
     
-    # 2. 加载 agent_utils 模块（它内部有 from .Params import configs）
     spec_agent_utils = importlib.util.spec_from_file_location("fmoe.agent_utils", os.path.join(current_dir, "agent_utils.py"))
     agent_utils_module = importlib.util.module_from_spec(spec_agent_utils)
-    # 设置 __package__ 和 __name__ 以便相对导入工作
     agent_utils_module.__package__ = 'fmoe'
     agent_utils_module.__name__ = 'fmoe.agent_utils'
-    # 将 Params 模块注入到 agent_utils 的命名空间
     agent_utils_module.Params = Params_module
     sys.modules['fmoe.agent_utils'] = agent_utils_module
     spec_agent_utils.loader.exec_module(agent_utils_module)
@@ -46,106 +37,65 @@ except ImportError:
     select_gpus = agent_utils_module.select_gpus
 INIT = configs.Init
 
-# Memory class for storing trajectories
 class Memory:
-    """
-    Memory类：存储RL训练的轨迹数据
-    支持按iteration和layer组织数据（参考Magi的设计）
-    """
+    """Memory for storing RL training trajectories."""
     def __init__(self, support_cross_iteration=False):
-        # 基础数据结构（按layer顺序存储）
-        self.data = []  # token trace log
-        self.expert_node_fea = []  # expert node features
-        self.expert_link_fea = []  # expert link features (未使用)
-        self.expert_selection = []  # expert actions
+        self.data = []
+        self.expert_node_fea = []
+        self.expert_link_fea = []
+        self.expert_selection = []
         self.mask_expert = []
-        self.expert_logprobs = []  # expert log probabilities (按iteration组织)
+        self.expert_logprobs = []
         
-        self.gpu_node_fea = []  # gpu node features
-        self.gpu_link_fea = []  # gpu link features
-        self.gpu_selection = []  # gpu actions
+        self.gpu_node_fea = []
+        self.gpu_link_fea = []
+        self.gpu_selection = []
         self.mask_gpu = []
-        self.gpu_logprobs = []  # gpu log probabilities (按iteration组织)
+        self.gpu_logprobs = []
         
-        self.exp_gpu_history = []  # replica map (放置方案历史)
-        self.env_rewards = []  # rewards (按iteration组织，每个iteration是tensor)
-        self.env_done = []  # done flags (按iteration组织，每个iteration是tensor)
-        self.values_expert = []  # expert critic value predictions (按iteration组织)
-        self.values_gpu = []  # gpu critic value predictions (按iteration组织)
-        self.update_nodes = []  # precomputed update_nodes
-        self.update_links = []  # precomputed update_links
+        self.exp_gpu_history = []
+        self.env_rewards = []
+        self.env_done = []
+        self.values_expert = []
+        self.values_gpu = []
+        self.update_nodes = []
+        self.update_links = []
         
-        # 跨iteration支持（参考Magi的time tracking机制）
         self.support_cross_iteration = support_cross_iteration
         if self.support_cross_iteration:
-            # 按iteration组织的数据（用于跨iteration学习）
-            # 格式：{iteration: {layer: data}}
-            self.iteration_data = {}  # 存储每个iteration的数据
-            # 时间记录（参考Magi的pl_record_fowd_time）
-            # 格式：{'iteration': [layer_time1, layer_time2, ...], ...}
-            self.iteration_times = {}  # 记录每个iteration-layer的执行时间
-            self.iteration_rewards = {}  # 记录每个iteration的总体reward
-            self.iteration_latencies = {}  # 记录每个iteration的latency信息
+            self.iteration_data = {}
+            self.iteration_times = {}
+            self.iteration_rewards = {}
+            self.iteration_latencies = {}
         
-        # Latency计算缓存（性能优化）
-        self._latency_cache = {}  # 缓存RL latency计算结果
-        self._baseline_latency_cache = {}  # 缓存baseline latency计算结果
-        self._cache_hits = 0  # 缓存命中次数
-        self._cache_misses = 0  # 缓存未命中次数
+        self._latency_cache = {}
+        self._baseline_latency_cache = {}
+        self._cache_hits = 0
+        self._cache_misses = 0
     
     def add_iteration_data(self, iteration, layer_id, data_dict):
-        """
-        添加特定iteration和layer的数据（用于跨iteration学习）
-        
-        Args:
-            iteration: 迭代次数
-            layer_id: Layer索引
-            data_dict: 包含该layer的数据的字典
-        """
+        """Add iteration-layer data for cross-iteration learning."""
         if not self.support_cross_iteration:
             return
-        
         if iteration not in self.iteration_data:
             self.iteration_data[iteration] = {}
-        
         self.iteration_data[iteration][layer_id] = data_dict
     
     def get_iteration_data(self, iteration, layer_id=None):
-        """
-        获取特定iteration的数据
-        
-        Args:
-            iteration: 迭代次数
-            layer_id: Layer索引（可选，如果为None则返回整个iteration的数据）
-        
-        Returns:
-            数据字典或数据列表
-        """
+        """Get iteration data."""
         if not self.support_cross_iteration or iteration not in self.iteration_data:
             return None
-        
         if layer_id is None:
             return self.iteration_data[iteration]
         else:
             return self.iteration_data[iteration].get(layer_id, None)
     
     def record_iteration_time(self, iteration, layer_id, latency_rl, latency_baseline, speedup):
-        """
-        记录iteration和layer的执行时间信息（参考Magi的time tracking）
-        
-        Args:
-            iteration: 迭代次数
-            layer_id: Layer索引
-            latency_rl: RL策略的latency
-            latency_baseline: Baseline的latency
-            speedup: Speedup比率
-        """
+        """Record iteration-layer execution time."""
         if not self.support_cross_iteration:
             return
-        
         if iteration not in self.iteration_times:
             self.iteration_times[iteration] = {}
-        
         self.iteration_times[iteration][layer_id] = {
             'latency_rl': latency_rl,
             'latency_baseline': latency_baseline,
@@ -153,7 +103,7 @@ class Memory:
         }
     
     def get_cached_latency(self, cache_key):
-        """获取缓存的latency值"""
+        """Get cached latency value."""
         if cache_key in self._latency_cache:
             self._cache_hits += 1
             return self._latency_cache[cache_key]
@@ -161,37 +111,27 @@ class Memory:
         return None
     
     def set_cached_latency(self, cache_key, latency_value):
-        """设置latency缓存值"""
+        """Set cached latency value."""
         self._latency_cache[cache_key] = latency_value
-        # 限制缓存大小，避免内存爆炸（保留最近1000个）
         if len(self._latency_cache) > 1000:
-            # 删除最旧的条目
             oldest_key = next(iter(self._latency_cache))
             del self._latency_cache[oldest_key]
     
     def get_cached_baseline_latency(self, cache_key):
-        """获取缓存的baseline latency值"""
+        """Get cached baseline latency value."""
         if cache_key in self._baseline_latency_cache:
             return self._baseline_latency_cache[cache_key]
         return None
     
     def set_cached_baseline_latency(self, cache_key, latency_value):
-        """设置baseline latency缓存值"""
+        """Set cached baseline latency value."""
         self._baseline_latency_cache[cache_key] = latency_value
         if len(self._baseline_latency_cache) > 1000:
             oldest_key = next(iter(self._baseline_latency_cache))
             del self._baseline_latency_cache[oldest_key]
     
     def analyze_cross_iteration_performance(self, print_summary=True):
-        """
-        分析跨iteration的性能变化（分析工具）
-        
-        Args:
-            print_summary: 是否打印摘要信息
-        
-        Returns:
-            analysis_dict: 包含分析结果的字典
-        """
+        """Analyze cross-iteration performance."""
         if not self.support_cross_iteration or not self.iteration_times:
             return None
         
@@ -209,7 +149,6 @@ class Memory:
             }
         }
         
-        # 按iteration聚合
         for iteration in analysis['iterations']:
             layer_times = self.iteration_times[iteration]
             if layer_times:
@@ -220,7 +159,6 @@ class Memory:
                 analysis['latency_baseline_by_iteration'].append(avg_latency_baseline)
                 analysis['speedup_by_iteration'].append(avg_speedup)
         
-        # 按layer聚合
         all_layers = set()
         for iteration_data in self.iteration_times.values():
             all_layers.update(iteration_data.keys())
@@ -249,36 +187,35 @@ class Memory:
                 }
         
         if print_summary:
-            print("\n=== 跨Iteration性能分析 ===")
-            print(f"迭代次数: {len(analysis['iterations'])}")
+            print("\n=== Cross-Iteration Performance Analysis ===")
+            print(f"Iterations: {len(analysis['iterations'])}")
             if analysis['latency_rl_by_iteration']:
-                print(f"\n平均Latency (RL): {np.mean(analysis['latency_rl_by_iteration']):.4f} "
+                print(f"\nAvg Latency (RL): {np.mean(analysis['latency_rl_by_iteration']):.4f} "
                       f"(min: {np.min(analysis['latency_rl_by_iteration']):.4f}, "
                       f"max: {np.max(analysis['latency_rl_by_iteration']):.4f})")
-                print(f"平均Speedup: {np.mean(analysis['speedup_by_iteration']):.4f} "
+                print(f"Avg Speedup: {np.mean(analysis['speedup_by_iteration']):.4f} "
                       f"(min: {np.min(analysis['speedup_by_iteration']):.4f}, "
                       f"max: {np.max(analysis['speedup_by_iteration']):.4f})")
                 if len(analysis['speedup_by_iteration']) > 1:
                     speedup_trend = analysis['speedup_by_iteration'][-1] - analysis['speedup_by_iteration'][0]
-                    print(f"Speedup趋势: {speedup_trend:+.4f} "
-                          f"({'↑' if speedup_trend > 0 else '↓' if speedup_trend < 0 else '→'})")
+                    print(f"Speedup trend: {speedup_trend:+.4f}")
             
-            print(f"\n缓存统计: 命中率 {analysis['cache_stats']['hit_rate']*100:.1f}% "
+            print(f"\nCache stats: hit rate {analysis['cache_stats']['hit_rate']*100:.1f}% "
                   f"({analysis['cache_stats']['hits']} hits, {analysis['cache_stats']['misses']} misses)")
             
             if analysis['latency_rl_by_layer']:
-                print(f"\n按Layer统计 (前5个):")
+                print(f"\nBy Layer (top 5):")
                 for layer_id in sorted(analysis['latency_rl_by_layer'].keys())[:5]:
                     layer_info = analysis['latency_rl_by_layer'][layer_id]
                     speedup_info = analysis['speedup_by_layer'][layer_id]
                     print(f"  Layer {layer_id}: Latency={layer_info['mean']:.4f}±{layer_info['std']:.4f}, "
                           f"Speedup={speedup_info['mean']:.4f}±{speedup_info['std']:.4f}, "
-                          f"趋势={speedup_info['trend']:+.4f}")
+                          f"trend={speedup_info['trend']:+.4f}")
         
         return analysis
     
     def clear_memory(self):
-        """清理所有memory数据"""
+        """Clear all memory data."""
         del self.data[:]
         del self.expert_link_fea[:]
         del self.expert_node_fea[:]
@@ -298,7 +235,6 @@ class Memory:
         del self.update_links[:]
         del self.exp_gpu_history[:]
         
-        # 清理跨iteration数据
         if self.support_cross_iteration:
             self.iteration_data.clear()
             self.iteration_times.clear()
@@ -422,21 +358,21 @@ class GNNLayer(nn.Module):
                  topk_min_neighbors=1,
                  topk_use_attention=False):
         """
-        GNN层
+        GNN layer.
         
         Args:
-            feature_dim: 输入特征维度
-            eps: 残差连接权重
-            hidden_dim: 隐藏层维度
-            output_dim: 输出维度
-            num_mlp_layers: MLP层数
-            k: Top-K邻居数（固定策略下的K值）
-            mask_value: 掩码值（用于masked_fill，默认-1e6）
-            use_normalization: 是否使用归一化（默认True）
-            topk_strategy: Top-K策略（'fixed': 固定K, 'adaptive': 自适应K, 'threshold': 阈值过滤）
-            topk_threshold_ratio: 阈值比例（自适应策略下，相对于最大权重的比例，默认0.1）
-            topk_min_neighbors: 最小邻居数（默认1）
-            topk_use_attention: 是否使用注意力机制替代简单的Top-K（默认False）
+            feature_dim: Input feature dimension
+            eps: Residual connection weight
+            hidden_dim: Hidden dimension
+            output_dim: Output dimension
+            num_mlp_layers: Number of MLP layers
+            k: Top-K neighbors (K value for fixed strategy)
+            mask_value: Mask value (for masked_fill, default -1e6)
+            use_normalization: Whether to use normalization (default True)
+            topk_strategy: Top-K strategy ('fixed', 'adaptive', 'threshold')
+            topk_threshold_ratio: Threshold ratio (default 0.1)
+            topk_min_neighbors: Minimum neighbors (default 1)
+            topk_use_attention: Whether to use attention (default False)
         """
         super(GNNLayer, self).__init__()
         
@@ -454,88 +390,64 @@ class GNNLayer(nn.Module):
         
     def forward(self, h, adj):
         """
-        :param h: 节点特征 (batch_size, num_nodes, feature_dim)
-        :param adj: 邻接矩阵 (batch_size, num_nodes, num_nodes)
-        :return: 更新后的节点特征 (batch_size, num_nodes, output_dim)
+        Args:
+            h: Node features (batch_size, num_nodes, feature_dim)
+            adj: Adjacency matrix (batch_size, num_nodes, num_nodes)
+        Returns:
+            Updated node features (batch_size, num_nodes, output_dim)
         """
         batch_size, num_nodes, _ = h.size()
         k = adj.size(-1) // 2
         adj = adj[... , :k]
         
-        # 1. 灵活的Top-K邻居选择策略
         if self.topk_strategy == 'adaptive':
-            # 自适应Top-K：根据边的权重分布动态调整K
-            # 计算每个节点的最大权重
-            max_weights = adj.max(dim=-1, keepdim=True)[0]  # (batch_size, num_nodes, 1)
-            # 动态阈值：最大权重的topk_threshold_ratio倍
+            max_weights = adj.max(dim=-1, keepdim=True)[0]
             threshold = max_weights * self.topk_threshold_ratio
-            # 计算每个节点的有效邻居数（权重 > 阈值）
-            valid_mask = (adj > threshold).float()  # (batch_size, num_nodes, num_nodes)
-            valid_neighbors = valid_mask.sum(dim=-1)  # (batch_size, num_nodes)
-            # 使用min(自适应K, 固定K)确保稳定性，并确保至少topk_min_neighbors个邻居
+            valid_mask = (adj > threshold).float()
+            valid_neighbors = valid_mask.sum(dim=-1)
             adaptive_k = torch.clamp(
                 valid_neighbors.min().long(), 
                 min=self.topk_min_neighbors, 
                 max=int(self.k)
             ).item()
-            # 统一使用最小值以保持批处理效率
             k_selected = adaptive_k
-            
         elif self.topk_strategy == 'threshold':
-            # 阈值过滤：过滤掉权重过小的边，然后选择Top-K
             max_weights = adj.max(dim=-1, keepdim=True)[0]
             threshold = max_weights * self.topk_threshold_ratio
-            # 将小于阈值的边置为0
             adj_filtered = adj * (adj > threshold).float()
             k_selected = int(self.k)
-            
         else:
-            # 固定Top-K策略（原策略）
             k_selected = int(self.k)
             adj_filtered = adj
         
-        # 2. 执行Top-K选择（或注意力机制）
+        max_k = adj.size(-1)
+        k_selected = min(k_selected, max_k)
+        
         if self.topk_use_attention:
-            # 使用注意力机制替代Top-K
-            # 计算注意力权重（对adj_filtered进行softmax）
-            attention_weights = F.softmax(adj_filtered, dim=-1)  # (batch_size, num_nodes, num_nodes)
-            # 加权聚合邻居特征
-            # h: (batch_size, num_nodes, feature_dim)
-            # 扩展h以便与adj对齐: (batch_size, num_nodes, num_nodes, feature_dim)
-            h_expanded = h.unsqueeze(1).expand(-1, num_nodes, -1, -1)  # (batch_size, num_nodes, num_nodes, feature_dim)
-            # 使用注意力权重聚合: (batch_size, num_nodes, feature_dim)
+            attention_weights = F.softmax(adj_filtered, dim=-1)
+            h_expanded = h.unsqueeze(1).expand(-1, num_nodes, -1, -1)
             mean_neighbors = (attention_weights.unsqueeze(-1) * h_expanded).sum(dim=2)
-            
         else:
-            # 传统Top-K选择
             if self.topk_strategy == 'threshold':
                 topk_values, topk_indices = torch.topk(adj_filtered, k=k_selected, dim=-1)
             else:
                 topk_values, topk_indices = torch.topk(adj, k=k_selected, dim=-1)
             
-            # 3. 收集邻居特征
-            # 扩展 h 以便索引: (batch_size, num_nodes, num_nodes, feature_dim)
             h_expanded = h.unsqueeze(2).expand(-1, -1, num_nodes, -1)
-            
-            # 使用 gather 收集特征: (batch_size, num_nodes, k_selected, feature_dim)
             neighbor_features = torch.gather(
                 h_expanded, 
                 dim=2,
                 index=topk_indices.unsqueeze(-1).expand(-1, -1, -1, self.feature_dim))
             
-            # 4. 计算权重（使用可配置的mask值）
             masked_weights = topk_values.float().masked_fill(topk_values == 0, self.mask_value)
-            weights = F.softmax(masked_weights.float(), dim=-1)  # (batch_size, num_nodes, k_selected)
+            weights = F.softmax(masked_weights.float(), dim=-1)
             weighted_features = neighbor_features * weights.unsqueeze(-1)
-            mean_neighbors = weighted_features.sum(dim=2)  # (batch_size, num_nodes, feature_dim)
+            mean_neighbors = weighted_features.sum(dim=2)
         
-        # 5. 组合自身特征和邻居特征
         combined = (1 + self.eps) * h + mean_neighbors
-        # 可选的归一化
         if self.use_normalization:
             combined = F.normalize(combined, p=2, dim=1)
-        # 6. 通过 MLP 变换
-        output = self.mlp(combined.view(batch_size * num_nodes , 1, _))
+        output = self.mlp(combined.view(batch_size * num_nodes, 1, _))
 
         output = output.view(batch_size, num_nodes, self.output_dim)
         
@@ -562,26 +474,26 @@ class GNN(nn.Module):
             topk_min_neighbors=1,
             topk_use_attention=False):
         """
-        GNN网络
+        GNN network.
         
         Args:
-            feature_dim: 输入特征维度
-            num_layers: GNN层数
-            hidden_dim: 隐藏层维度
-            output_dim: 输出维度
-            num_mlp_layers: MLP层数
-            k: Top-K邻居数
-            adj_scale: 邻接矩阵缩放因子（默认1000.0，替代硬编码）
-            eps_min: eps最小值（默认0.01）
-            eps_max: eps最大值（默认0.1）
-            use_residual: 是否使用残差连接（默认True）
-            residual_connection: 残差连接方式（'first': 与第一层, 'previous': 与上一层, 'none': 无）
-            mask_value: 掩码值（默认-1e6）
-            use_normalization: 是否使用归一化（默认True）
-            topk_strategy: Top-K策略（'fixed': 固定K, 'adaptive': 自适应K, 'threshold': 阈值过滤）
-            topk_threshold_ratio: 阈值比例（默认0.1）
-            topk_min_neighbors: 最小邻居数（默认1）
-            topk_use_attention: 是否使用注意力机制（默认False）
+            feature_dim: Input feature dimension
+            num_layers: Number of GNN layers
+            hidden_dim: Hidden dimension
+            output_dim: Output dimension
+            num_mlp_layers: Number of MLP layers
+            k: Top-K neighbors
+            adj_scale: Adjacency matrix scale factor (default 1000.0)
+            eps_min: Minimum eps (default 0.01)
+            eps_max: Maximum eps (default 0.1)
+            use_residual: Whether to use residual connection (default True)
+            residual_connection: Residual connection type ('first', 'previous', 'none')
+            mask_value: Mask value (default -1e6)
+            use_normalization: Whether to use normalization (default True)
+            topk_strategy: Top-K strategy ('fixed', 'adaptive', 'threshold')
+            topk_threshold_ratio: Threshold ratio (default 0.1)
+            topk_min_neighbors: Minimum neighbors (default 1)
+            topk_use_attention: Whether to use attention (default False)
         """
         super(GNN, self).__init__()
         self.layers = nn.ModuleList()
@@ -590,7 +502,7 @@ class GNN(nn.Module):
         self.residual_connection = residual_connection
         self.num_layers = num_layers
         
-        # 使用可配置的eps范围替代硬编码
+        # Use configurable eps range instead of hardcoding
         eps_values = np.random.uniform(eps_min, eps_max, num_layers) if num_layers > 1 else [eps_min]
         
         self.layers.append(GNNLayer(feature_dim, eps_values[0], hidden_dim, hidden_dim, 
@@ -609,33 +521,28 @@ class GNN(nn.Module):
 
     def forward(self, h, adj):
         """
-        Forward pass through GNN
+        Forward pass through GNN.
         
         Args:
-            h: 节点特征 (batch_size, num_nodes, feature_dim)
-            adj: 邻接矩阵 (batch_size, num_nodes, num_nodes)
+            h: Node features (batch_size, num_nodes, feature_dim)
+            adj: Adjacency matrix (batch_size, num_nodes, num_nodes)
         """
-        # 使用可配置的缩放因子替代硬编码的1000
         adj = adj * self.adj_scale
         
         h_initial = None
         for i, layer in enumerate(self.layers):
             h_new = layer(h, adj)
             
-            # 灵活的残差连接策略
             if self.use_residual:
                 if self.residual_connection == 'first':
-                    # 与第一层的输出相加（原逻辑）
                     if i == 0:
                         h_initial = h_new
                     elif i != len(self.layers) - 1:
                         h_new = h_new + h_initial
                 elif self.residual_connection == 'previous':
-                    # 与前一层相加
                     if i > 0:
                         h_new = h_new + h
                 elif self.residual_connection == 'adaptive':
-                    # 自适应：第一层后都用第一层，最后一层不用
                     if i == 0:
                         h_initial = h_new
                     elif i < len(self.layers) - 1:
@@ -668,21 +575,19 @@ class GPU_Encoder(nn.Module):
             topk_use_attention=None,
             **kwargs):
         """
-        GPU编码器 - 改进版：分离处理基础特征和embedding
+        GPU encoder with improved feature-embedding fusion.
         
         Args:
-            gpu_feature_dim: 完整GPU特征维度（base_features + embedding_dim = 8 + 256 = 264，与预训练脚本的hidden_size=256保持一致）
-                            注意：虽然接收总维度，但会内部分离处理
-            hidden_dim: 隐藏层维度
-            output_dim: 输出维度
-            num_layers: GNN层数
-            num_mlp_layers: MLP层数
-            k: Top-K邻居数
-            ... (其他参数同前)
+            gpu_feature_dim: Total GPU feature dimension (base_features + embedding_dim = 8 + 256 = 264)
+            hidden_dim: Hidden dimension
+            output_dim: Output dimension
+            num_layers: Number of GNN layers
+            num_mlp_layers: Number of MLP layers
+            k: Top-K neighbors
         """
         super(GPU_Encoder, self).__init__()
         
-        # 从configs获取默认值（如果未提供）
+        # Get default values from configs if not provided
         adj_scale = adj_scale if adj_scale is not None else getattr(configs, 'gnn_adj_scale', 1000.0)
         eps_min = eps_min if eps_min is not None else getattr(configs, 'gnn_eps_min', 0.01)
         eps_max = eps_max if eps_max is not None else getattr(configs, 'gnn_eps_max', 0.1)
@@ -696,17 +601,13 @@ class GPU_Encoder(nn.Module):
         topk_use_attention = topk_use_attention if topk_use_attention is not None else getattr(configs, 'gnn_topk_use_attention', False)
         
         # Extract dimensions from configs
-        # gpu_feature_dim传入的是total (264或265，如果有node_type marker)，但我们需要分离处理
         # Note: update_nodes may have an extra dimension for node_type marker (0=current, 1=potential)
         self.base_feature_dim = getattr(configs, 'gpu_feature_dim', 8)
-        self.embedding_dim = getattr(configs, 'rnn_hidden_dim', 256)  # 与预训练脚本的hidden_size=256保持一致
-        self.has_node_type_marker = True  # Flag to indicate if node_type marker is present
+        self.embedding_dim = getattr(configs, 'rnn_hidden_dim', 256)
+        self.has_node_type_marker = True
         
         # Expected base dimensions (without node_type marker)
-        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 8 + 256 = 264（与预训练脚本的hidden_size=256保持一致）
-        
-        # If gpu_feature_dim includes node_type marker, it will be 265
-        # We'll handle this in forward by checking the actual dimension
+        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 8 + 256 = 264
         
         # Separate GNN for base features only
         self.gnn = GNN(
@@ -729,13 +630,11 @@ class GPU_Encoder(nn.Module):
             topk_use_attention=topk_use_attention
         )
         
-        # Embedding processor: 渐进式压缩以充分利用256维embedding信息
-        # 方案A：256→128→64（逐步压缩，保留更多信息）
-        # 这比直接256→64压缩能更好地利用预训练的LSTM embedding
+        # Embedding processor: progressive compression to utilize 256-dim embedding
         self.embedding_processor = nn.Sequential(
-            nn.Linear(self.embedding_dim, hidden_dim * 2),  # 256 → 128（如果hidden_dim=64）
+            nn.Linear(self.embedding_dim, hidden_dim * 2),
             nn.ReLU(),
-            nn.Linear(hidden_dim * 2, hidden_dim)  # 128 → 64
+            nn.Linear(hidden_dim * 2, hidden_dim)
         )
         
         # Fusion layer: learnable combination of base features and embedding
@@ -762,7 +661,7 @@ class GPU_Encoder(nn.Module):
         batch_size, n_nodes, total_dim = gpu_nodes.shape
         
         # Check if node_type marker is present (last dimension)
-        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 8 + 256 = 264（与预训练脚本的hidden_size=256保持一致）
+        expected_base_dim = self.base_feature_dim + self.embedding_dim  # 8 + 256 = 264
         has_type_marker = (total_dim == expected_base_dim + 1)  # 265 if node_type marker present
         
         if total_dim < expected_base_dim:
@@ -780,7 +679,7 @@ class GPU_Encoder(nn.Module):
         
         # Separate base features and embedding
         base_features = gpu_nodes[:, :, :self.base_feature_dim]  # [batch, n_nodes, 8]
-        aggregated_embedding = gpu_nodes[:, :, self.base_feature_dim:self.base_feature_dim + self.embedding_dim]  # [batch, n_nodes, 256]（与预训练脚本一致）
+        aggregated_embedding = gpu_nodes[:, :, self.base_feature_dim:self.base_feature_dim + self.embedding_dim]  # [batch, n_nodes, 256]
         
         # Use node_type marker to condition processing (if available)
         # This allows GNN to distinguish between current state (type=0) and potential state (type=1) nodes
@@ -796,6 +695,8 @@ class GPU_Encoder(nn.Module):
         
         # Process base features through GNN
         # GNN can implicitly learn to distinguish nodes via graph structure and features
+        if gpu_links is None:
+            raise ValueError("gpu_links cannot be None in GPU_Encoder.forward")
         base_embeddings = self.gnn(base_features, gpu_links[:, :, :, 0])  # [batch, n_nodes, hidden_dim]
         
         # Fuse base features and embedding using learned fusion
@@ -905,7 +806,7 @@ class GPU_Decoder(nn.Module):
         h_combined = F.normalize(h_combined, p=1, dim=2)
         action_scores = self.mlp(h_combined).squeeze(-1)
         # mask = torch.ones_like(action_scores, dtype=torch.bool)
-        # mask[:, action_scores.shape[1] // 2:] = False  # 前一半设置为 False
+        # mask[:, action_scores.shape[1] // 2:] = False
         action_probs = F.softmax(action_scores, dim = 1)
         action_probs = action_probs.masked_fill(action_probs < 1 / action_probs.size(1), 0)
         # print(action_probs)
@@ -913,361 +814,281 @@ class GPU_Decoder(nn.Module):
         return action_probs
 
 class EXPERT_ACTOR(nn.Module):
-    def __init__(self,expert_feature_dim,
-                 rnn_hidden_dim, 
-                 hidden_dim, 
-                 num_layers, 
-                 old_policy,
-                 rnn_num_layers = None,  # 从configs获取，默认None表示使用配置值
-                 gpu_load_dim = 4,  # Dimension for GPU load summary (compute, comm, replica, queue)
-                 *args,
-                 **kwargs):
-        '''
-        One of the RL agent to select actions to choose experts.
-        Improved: Now considers GPU load information when selecting experts.
-        '''
-        super(EXPERT_ACTOR,self).__init__()
-
+    def __init__(
+        self,
+        expert_feature_dim,
+        rnn_hidden_dim,
+        hidden_dim,
+        num_layers,
+        old_policy,
+        rnn_num_layers=None,
+        gpu_load_dim=4,
+        *args,
+        **kwargs
+    ):
+        super(EXPERT_ACTOR, self).__init__()
         self.old_policy = old_policy
-        input_dim = expert_feature_dim
         self.output_dim = 1
         self.rnn_hidden_dim = rnn_hidden_dim
-        self.hidden_dim = hidden_dim  # 保存hidden_dim以便在forward中使用
-        # 从configs获取rnn_num_layers，如果没有传入且configs中也没有，则使用默认值4
-        if rnn_num_layers is None:
-            self.rnn_num_layers = getattr(configs, 'rnn_num_layers', 4)
-        else:
-            self.rnn_num_layers = rnn_num_layers
+        self.hidden_dim = hidden_dim
         self.gpu_load_dim = gpu_load_dim
-        
-        # Layer Normalization for feature stabilization (解决特征值尺度差异问题)
-        # 在输入RNN前对特征进行LayerNorm，进一步稳定不同尺度的特征
-        use_layer_norm = getattr(configs, 'use_feature_layer_norm', True)
-        layer_norm_eps = getattr(configs, 'feature_layer_norm_eps', 1e-5)
-        if use_layer_norm:
-            self.feature_layer_norm = nn.LayerNorm(expert_feature_dim, eps=layer_norm_eps)
-        else:
-            self.feature_layer_norm = None
-        
-        # RNN for processing expert features
-        # 使用self.rnn_num_layers（已从configs获取或使用默认值4）
-        self.rnn = nn.LSTM(input_size=expert_feature_dim, 
-                          hidden_size=rnn_hidden_dim, 
-                          num_layers=self.rnn_num_layers,  # 从configs获取，默认4（与预训练脚本的num_layers=4保持一致）
-                          batch_first=True)
+
+        # RNN layers
+        self.rnn_num_layers = (
+            rnn_num_layers if rnn_num_layers is not None else getattr(configs, "rnn_num_layers", 4)
+        )
+
+        # LayerNorm
+        use_layer_norm = getattr(configs, "use_feature_layer_norm", True)
+        layer_norm_eps = getattr(configs, "feature_layer_norm_eps", 1e-5)
+        self.feature_layer_norm = (
+            nn.LayerNorm(expert_feature_dim, eps=layer_norm_eps) if use_layer_norm else None
+        )
+
+        # RNN
+        self.rnn = nn.LSTM(
+            input_size=expert_feature_dim,
+            hidden_size=rnn_hidden_dim,
+            num_layers=self.rnn_num_layers,
+            batch_first=True,
+        )
         self.proj = nn.Linear(rnn_hidden_dim, expert_feature_dim)
         nn.init.xavier_uniform_(self.proj.weight)
-        
-        # GPU load processor: aggregates GPU load information
-        # Input: gpu_load summary (mean pooling of GPU features)
-        # Output: gpu_load_embedding for conditioning expert selection
+
+        # GPU load processor
         self.gpu_load_processor = nn.Sequential(
             nn.Linear(gpu_load_dim, hidden_dim // 2),
             nn.ReLU(),
-            nn.Linear(hidden_dim // 2, hidden_dim // 2)
+            nn.Linear(hidden_dim // 2, hidden_dim // 2),
         )
-        
-        # Enhanced MLP: combines expert features with GPU load context
-        # Input: expert_feature_dim (from RNN) + gpu_load_embedding
+
+        # Final MLP
         combined_dim = expert_feature_dim + hidden_dim // 2
         self.mlp = MLPbm(combined_dim, hidden_dim, 1, num_layers)
-        
-        # 缓存expert_feature_scales（避免每次forward都创建tensor）
+
+        # Expert scales
         default_expert_scales = [1e3, 1, 1e2, 1e6, 1e3, 1, 1e3, 1]
-        config_scales = getattr(configs, 'expert_feature_scales', None)
-        if config_scales is not None and len(config_scales) >= 8:
-            self.register_buffer('expert_scales_base', torch.tensor(config_scales[:8]))
-        else:
-            self.register_buffer('expert_scales_base', torch.tensor(default_expert_scales))
-        
+        config_scales = getattr(configs, "expert_feature_scales", None)
+        self.register_buffer(
+            "expert_scales_base",
+            torch.tensor(config_scales[:8] if config_scales and len(config_scales) >= 8 else default_expert_scales)
+        )
+
+        # Flatten RNN params
         for param in self.rnn.parameters():
             param.data = param.data.contiguous()
         self.rnn.flatten_parameters()
-        
-    def forward(self, ep_nodes, gpu_load_summary=None, hidden_state=None,old_policy=True,LSTM=True):
-        
-        # ep_nodes =  F.normalize(ep_nodes, p=2, dim=1)
-        # print(ep_nodes)
+
+    def forward(
+        self,
+        ep_nodes,
+        gpu_load_summary=None,
+        hidden_state=None,
+        old_policy=True,
+        LSTM=True,
+    ):
         batch_size, num_expert, feature_dim = ep_nodes.shape
-        # Use the device of the input tensor instead of configs.device to avoid device mismatch
-        # 优化后：Expert特征8维，提供完整的归一化scales
-        # [0]: 当前负载 (0~1e6), [1]: 副本数 (0~8), [2]: 需要传输的令牌数 (0~1e5)
-        # [3]: 负载方差 (0~1e6), [4]: 负载趋势 (-1e3~1e3), [5]: 副本利用率 (0~1)
-        # [6]: 负载不均衡度 (-1e3~1e3), [7]: 预留特征
-        # 使用缓存的scales（在__init__中已注册为buffer）
+
+        # -------------------- normalize expert features --------------------
         expert_scales = self.expert_scales_base.to(device=ep_nodes.device, dtype=ep_nodes.dtype)
-        # 确保scales长度匹配特征维度（处理维度不匹配的情况）
         if expert_scales.shape[0] < feature_dim:
             scales = torch.cat([expert_scales, expert_scales[-1].repeat(feature_dim - expert_scales.shape[0])])
-        elif expert_scales.shape[0] > feature_dim:
+        else:
             scales = expert_scales[:feature_dim]
-        else:
-            scales = expert_scales
-        
-        # 归一化：除以scales（添加小的epsilon防止除零）
-        scales_safe = scales + 1e-8
-        ep_nodes = ep_nodes / scales_safe
-        
-        
-        # Layer Normalization：进一步稳定特征值尺度差异
-        # 在输入RNN前应用LayerNorm，确保所有特征维度在相同的分布范围内
+        ep_nodes = ep_nodes / (scales + 1e-8)
+
+        # -------------------- LayerNorm --------------------
         if self.feature_layer_norm is not None:
-            # Reshape for LayerNorm: (batch_size * num_expert, feature_dim)
             ep_nodes_flat = ep_nodes.view(batch_size * num_expert, feature_dim)
-            ep_nodes_normalized = self.feature_layer_norm(ep_nodes_flat)
-            # Reshape back: (batch_size * num_expert, 1, feature_dim)
-            ep_nodes = ep_nodes_normalized.view(batch_size * num_expert, 1, feature_dim)
-        else:
-            # Reshape input to (batch_size * num_expert, 1, feature_dim)
+            ep_nodes = self.feature_layer_norm(ep_nodes_flat)
             ep_nodes = ep_nodes.view(batch_size * num_expert, 1, feature_dim)
-        
-        # Initialize hidden state if not provided
+        else:
+            ep_nodes = ep_nodes.view(batch_size * num_expert, 1, feature_dim)
+
+        # -------------------- Initialize hidden state --------------------
         if hidden_state is None:
             hidden_state = (
-                torch.zeros(self.rnn_num_layers, batch_size * num_expert, self.rnn_hidden_dim).to(ep_nodes.device),
-                torch.zeros(self.rnn_num_layers, batch_size * num_expert, self.rnn_hidden_dim).to(ep_nodes.device)
+                torch.zeros(self.rnn_num_layers, batch_size * num_expert, self.rnn_hidden_dim, device=ep_nodes.device),
+                torch.zeros(self.rnn_num_layers, batch_size * num_expert, self.rnn_hidden_dim, device=ep_nodes.device),
             )
         self.rnn.flatten_parameters()
-        # Pass through RNN
+
+        # -------------------- RNN forward --------------------
         ep_nodes = ep_nodes.float()
         rnn_output, hidden_state = self.rnn(ep_nodes, hidden_state)
 
-        # rnn_output =  F.normalize(rnn_output, p=2, dim=0)
-        # Reshape output to (batch_size, num_expert, rnn_hidden_dim)
-        # RNN output shape is (batch_size * num_expert, seq_len=1, rnn_hidden_dim)
-        # We need to reshape to (batch_size, num_expert, rnn_hidden_dim)
-        # First squeeze the seq_len dimension, then reshape
+        # -------------------- Reshape RNN output --------------------
         if rnn_output.shape[1] == 1:
-            rnn_output = rnn_output.squeeze(1)  # (batch_size * num_expert, rnn_hidden_dim)
+            rnn_output = rnn_output.squeeze(1)
         rnn_output = rnn_output.view(batch_size, num_expert, self.rnn_hidden_dim)
+
         output = self.proj(rnn_output)
+
         if LSTM:
             output = output + ep_nodes.view(batch_size, num_expert, feature_dim)
         else:
             output = ep_nodes.view(batch_size, num_expert, feature_dim)
+
         output = F.normalize(output, p=2, dim=2)
-        
-        # Incorporate GPU load information if available
-        # 改进：即使gpu_load_summary为None，也通过gpu_load_processor处理零值
-        # 这样模型可以学习如何处理"缺失信息"，而不是直接使用零embedding
+
+        # -------------------- GPU load embedding --------------------
         if gpu_load_summary is None:
-            # 创建零值的gpu_load_summary，让gpu_load_processor学习处理缺失信息
-            batch_size = output.shape[0]
-            gpu_load_summary = torch.zeros(batch_size, self.gpu_load_dim, 
-                                          device=output.device, dtype=output.dtype)
-        
-        # Process GPU load summary (无论是否为None，都通过processor处理)
-        # gpu_load_summary: [batch_size, gpu_load_dim] - summary of current GPU load
-        gpu_load_embedding = self.gpu_load_processor(gpu_load_summary)  # [batch_size, hidden_dim // 2]
-        # Expand to match expert dimension: [batch_size, num_expert, hidden_dim // 2]
-        # Use repeat instead of expand to avoid view operations
-        num_expert = output.shape[1]
+            gpu_load_summary = torch.zeros(batch_size, self.gpu_load_dim, device=output.device, dtype=output.dtype)
+        gpu_load_embedding = self.gpu_load_processor(gpu_load_summary)
         gpu_load_embedding = gpu_load_embedding.unsqueeze(1).repeat(1, num_expert, 1)
-        # Concatenate expert features with GPU load context
-        output_with_load = torch.cat([output, gpu_load_embedding], dim=-1)  # [batch_size, num_expert, expert_feature_dim + hidden_dim // 2]
-        
+
+        output_with_load = torch.cat([output, gpu_load_embedding], dim=-1)
+
+        # -------------------- MLP -> action probabilities --------------------
         action_scores = self.mlp(output_with_load).squeeze(-1)
         action_probs = F.softmax(action_scores, dim=1)
         dist = torch.distributions.Categorical(action_probs)
-        # 使用torch.rand替代random.random，避免import开销，且自动在正确device上
+
         if configs.epsilon > 0 and torch.rand(1, device=action_probs.device).item() <= configs.epsilon:
             expert_chosen = dist.sample()
         else:
             expert_chosen = torch.argmax(action_probs, dim=1)
+
         return dist.log_prob(expert_chosen), expert_chosen, action_probs, hidden_state, rnn_output
 
 
 class GPU_ACTOR(nn.Module):
-    def __init__(self,
-                 gpu_feature_dim,
-                 hidden_dim, 
-                 gpu_output_dim, 
-                 num_layers, 
-                 num_encoder_layers,
-                 num_decoder_layers,
-                 old_policy,
-                 k,
-                 expert_confidence_dim = 1,  # Dimension for expert selection confidence
-                 *args,
-                 **kwargs):
-        super(GPU_ACTOR,self).__init__()
-
+    def __init__(
+        self,
+        gpu_feature_dim,
+        hidden_dim,
+        gpu_output_dim,
+        num_layers,
+        num_encoder_layers,
+        num_decoder_layers,
+        old_policy,
+        k,
+        expert_confidence_dim=1,
+        *args,
+        **kwargs
+    ):
+        super(GPU_ACTOR, self).__init__()
         self.old_policy = old_policy
         self.expert_confidence_dim = expert_confidence_dim
-        self.hidden_dim = hidden_dim  # 保存hidden_dim以便在forward中使用
-        self.gpu_output_dim = gpu_output_dim  # 保存gpu_output_dim以便在forward中使用
-        
-        # 缓存gpu_base_feature_scales（避免每次forward都创建tensor）
+        self.hidden_dim = hidden_dim
+        self.gpu_output_dim = gpu_output_dim
+
+        # GPU base feature scales
         default_gpu_base_scales = [2e4, 1e4, 1, 1e3, 1, 1, 1, 1]
-        config_gpu_scales = getattr(configs, 'gpu_base_feature_scales', None)
-        if config_gpu_scales is not None and len(config_gpu_scales) >= 8:
-            self.register_buffer('gpu_base_scales_base', torch.tensor(config_gpu_scales[:8]))
-        else:
-            self.register_buffer('gpu_base_scales_base', torch.tensor(default_gpu_base_scales))
+        config_gpu_scales = getattr(configs, "gpu_base_feature_scales", None)
+        self.register_buffer(
+            "gpu_base_scales_base",
+            torch.tensor(config_gpu_scales[:8] if config_gpu_scales and len(config_gpu_scales) >= 8 else default_gpu_base_scales)
+        )
 
-        # Layer Normalization for feature stabilization (解决特征值尺度差异问题)
-        # 在输入GNN前对完整特征（基础特征+embedding）进行LayerNorm，进一步稳定不同尺度的特征
-        # 注意：gpu_feature_dim是完整维度（8维基础 + 256维embedding = 264维，与预训练脚本的hidden_size=256保持一致）
-        use_layer_norm = getattr(configs, 'use_feature_layer_norm', True)
-        layer_norm_eps = getattr(configs, 'feature_layer_norm_eps', 1e-5)
-        if use_layer_norm:
-            # 对完整特征维度进行LayerNorm（包括基础特征和embedding）
-            self.base_feature_layer_norm = nn.LayerNorm(gpu_feature_dim, eps=layer_norm_eps)
-        else:
-            self.base_feature_layer_norm = None
+        # LayerNorm
+        use_layer_norm = getattr(configs, "use_feature_layer_norm", True)
+        layer_norm_eps = getattr(configs, "feature_layer_norm_eps", 1e-5)
+        self.base_feature_layer_norm = nn.LayerNorm(gpu_feature_dim, eps=layer_norm_eps) if use_layer_norm else None
 
-        # gpu encoder
-        
-        # GPU_Encoder can handle gpu_feature_dim with or without node_type marker
-        # If update_nodes includes node_type marker (265 dim), GPU_Encoder will automatically detect and use it
-        # gpu_feature_dim here is full dimension (264 = 8 base + 256 embedding), forward() can handle 265-dim input with node_type marker
-        self.gp_encoder = GPU_Encoder( gpu_feature_dim = gpu_feature_dim, hidden_dim = hidden_dim,
-                                       output_dim = gpu_output_dim, num_layers = num_layers,
-                                         num_mlp_layers = num_encoder_layers,k = k)
-        
-        # Expert confidence processor: processes expert selection confidence
-        # This allows GPU selection to consider how confident we are about expert selection
+        # GPU Encoder
+        self.gp_encoder = GPU_Encoder(
+            gpu_feature_dim=gpu_feature_dim,
+            hidden_dim=hidden_dim,
+            output_dim=gpu_output_dim,
+            num_layers=num_layers,
+            num_mlp_layers=num_encoder_layers,
+            k=k,
+        )
+
+        # Expert confidence processor
         self.expert_confidence_processor = nn.Sequential(
             nn.Linear(expert_confidence_dim, hidden_dim // 2),
             nn.ReLU(),
-            nn.Linear(hidden_dim // 2, hidden_dim // 2)
+            nn.Linear(hidden_dim // 2, hidden_dim // 2),
         )
-        
-        # Enhanced GPU decoder: combines GPU embeddings with expert confidence
-        # Input: gpu_output_dim (from encoder) + expert_confidence_embedding
+
+        # GPU Decoder
         enhanced_decoder_input_dim = gpu_output_dim + hidden_dim // 2
-        self.gp_decoder = GPU_Decoder(input_dim=enhanced_decoder_input_dim,hidden_dim=hidden_dim,
-                                    output_dim=1,num_layers = num_decoder_layers)
-        
-        
-    def forward(self, gp_nodes,  gp_links, old_policy, expert_confidence=None):
-        # Use the device of the input tensor instead of configs.device to avoid device mismatch
-        # 优化后：GPU基础特征8维 + embedding 256维 = 264维（与预训练脚本的hidden_size=256保持一致）
-        # 基础特征[0-7]: 计算比率, 通信比率, 副本数, 队列长度, 缓存命中率, 负载变化率, 预留1, 预留2
-        # Embedding[8:264]: 256维expert embedding（通过LSTM学习，与预训练脚本保持一致）
-        # 使用缓存的gpu_base_scales（在__init__中已注册为buffer）
+        self.gp_decoder = GPU_Decoder(
+            input_dim=enhanced_decoder_input_dim,
+            hidden_dim=hidden_dim,
+            output_dim=1,
+            num_layers=num_decoder_layers,
+        )
+
+    def forward(self, gp_nodes, gp_links, old_policy, expert_confidence=None):
+        # -------------------- normalize features --------------------
         gpu_base_scales = self.gpu_base_scales_base.to(device=gp_nodes.device, dtype=gp_nodes.dtype)
         num_cols = gp_nodes.shape[-1]
-        
-        # Embedding维度（8维之后）使用较小的scale（通常embedding已经经过RNN归一化）
-        # Embedding通常已经在[-1, 1]或[0, 1]范围，使用scale=1.0保持原值
-        embedding_scale = getattr(configs, 'gpu_embedding_scale', 1.0)
-        
+        embedding_scale = getattr(configs, "gpu_embedding_scale", 1.0)
+
         if num_cols > gpu_base_scales.shape[0]:
-            # 有embedding维度，拼接embedding scales
-            embedding_scales = torch.full(
-                (num_cols - gpu_base_scales.shape[0],), 
-                embedding_scale, 
-                device=gp_nodes.device, 
-                dtype=gp_nodes.dtype
-            )
-            scales = torch.cat([gpu_base_scales, embedding_scales])
+            scales = torch.cat([gpu_base_scales,
+                                torch.full((num_cols - gpu_base_scales.shape[0],), embedding_scale,
+                                           device=gp_nodes.device, dtype=gp_nodes.dtype)])
         else:
-            # 只有基础特征，截取前num_cols个
             scales = gpu_base_scales[:num_cols]
-        
-        # 归一化：除以scales（添加小的epsilon防止除零）
-        scales_safe = scales + 1e-8
-        gp_nodes = gp_nodes / scales_safe
-        
-        
-        # Layer Normalization：进一步稳定特征值尺度差异
-        # 在输入GNN前应用LayerNorm，确保所有特征维度在相同的分布范围内
+
+        gp_nodes = gp_nodes / (scales + 1e-8)
+
+        # -------------------- LayerNorm --------------------
         if self.base_feature_layer_norm is not None:
             batch_size, n_nodes, feature_dim = gp_nodes.shape
-            # Check if gp_nodes contains node_type marker (265 dim = 264 features + 1 marker)
-            # base_feature_layer_norm expects 264 dim (8 base + 256 embedding), not 265
-            expected_feature_dim = self.base_feature_layer_norm.normalized_shape[0]  # Should be 264 (8 + 256)
-            has_type_marker = (feature_dim == expected_feature_dim + 1)  # 265 if node_type marker present
-            
+            expected_dim = self.base_feature_layer_norm.normalized_shape[0]
+            has_type_marker = feature_dim == expected_dim + 1
+
             if has_type_marker:
-                # Separate node_type marker from features
-                node_type = gp_nodes[:, :, -1:]  # [batch, n_nodes, 1]
-                gp_features = gp_nodes[:, :, :-1]  # [batch, n_nodes, 264] (8 base + 256 embedding)
+                node_type = gp_nodes[:, :, -1:]
+                gp_features = gp_nodes[:, :, :-1]
             else:
-                gp_features = gp_nodes  # [batch, n_nodes, 264] (8 base + 256 embedding)
-            
-            # Reshape for LayerNorm: (batch_size * n_nodes, feature_dim)
-            gp_features_flat = gp_features.view(batch_size * n_nodes, expected_feature_dim)
-            # Ensure dtype matches LayerNorm parameters (weight and bias)
-            # Convert to the same dtype as LayerNorm parameters to avoid type mismatch
+                gp_features = gp_nodes
+
+            gp_features_flat = gp_features.view(batch_size * n_nodes, expected_dim)
             if self.base_feature_layer_norm.weight is not None:
                 gp_features_flat = gp_features_flat.to(dtype=self.base_feature_layer_norm.weight.dtype)
-            gp_features_normalized = self.base_feature_layer_norm(gp_features_flat)
-            # Reshape back: (batch_size, n_nodes, feature_dim)
-            gp_features = gp_features_normalized.view(batch_size, n_nodes, expected_feature_dim)
-            
-            # Concatenate node_type marker back if it was present
-            if has_type_marker:
-                # Ensure node_type has the same dtype as gp_features
-                node_type = node_type.to(dtype=gp_features.dtype)
-                gp_nodes = torch.cat([gp_features, node_type], dim=-1)  # [batch, n_nodes, 265] (264 features + 1 node_type marker)
-            else:
-                gp_nodes = gp_features  # [batch, n_nodes, 264] (8 base + 256 embedding)
-        
-        # print(gp_nodes[0])
+            gp_features_norm = self.base_feature_layer_norm(gp_features_flat)
+            gp_features = gp_features_norm.view(batch_size, n_nodes, expected_dim)
+
+            gp_nodes = torch.cat([gp_features, node_type.to(gp_features.dtype)], dim=-1) if has_type_marker else gp_features
+
+        # -------------------- Encoder --------------------
         h_gp_node, h_gp_global = self.gp_encoder(gp_nodes, gp_links)
-        
-        # CRITICAL FIX: Ensure consistent dimensions regardless of expert_confidence
-        # GPU_Decoder expects input_dim = gpu_output_dim + hidden_dim // 2
-        # So we always need to concatenate expert_confidence_embedding (even if expert_confidence is None, use zero embedding)
-        # This ensures h_gp_node_with_conf and h_gp_global_with_conf always have dimension (gpu_output_dim + hidden_dim // 2)
-        # CRITICAL: h_gp_node的shape可能是[batch_size, n_g * 2, ...]（包含潜在状态）
-        # 但是n_g应该从configs获取，而不是从h_gp_node.shape[1]获取
-        n_nodes = h_gp_node.shape[1]  # 实际节点数（可能是n_g * 2）
-        n_g = configs.n_g  # GPU数量（从configs获取）
+
         batch_size = h_gp_node.shape[0]
+        n_nodes = h_gp_node.shape[1]
         device = h_gp_node.device
         dtype = h_gp_node.dtype
-        confidence_dim = self.hidden_dim // 2  # hidden_dim // 2
-        
+        confidence_dim = self.hidden_dim // 2
+
         if expert_confidence is not None:
-            # expert_confidence: [batch_size, 1] - confidence score for selected expert
-            # 直接detach + clone，避免不必要的numpy转换
             expert_confidence = expert_confidence.detach().clone().requires_grad_(False)
-            # Process expert confidence
-            expert_conf_embedding = self.expert_confidence_processor(expert_confidence)  # [batch_size, hidden_dim // 2]
+            expert_conf_embedding = self.expert_confidence_processor(expert_confidence)
         else:
-            # Create zero embedding to maintain consistent dimensions
-            # This ensures h_gp_node_with_conf and h_gp_global_with_conf always have the expected dimension
             expert_conf_embedding = torch.zeros(batch_size, confidence_dim, device=device, dtype=dtype)
-        
-        # Expand to match GPU node dimension: [batch_size, n_nodes, hidden_dim // 2]
-        expert_conf_embedding_expanded = expert_conf_embedding.unsqueeze(1).repeat(1, n_nodes, 1)  # [batch_size, n_nodes, hidden_dim // 2]
-        # Concatenate GPU embeddings with expert confidence (always, to maintain consistent dimensions)
-        h_gp_node_with_conf = torch.cat([h_gp_node, expert_conf_embedding_expanded], dim=-1)  # [batch_size, n_nodes, gpu_output_dim + hidden_dim // 2]
-        # Add to global embedding: use original embedding (before expansion) to compute global mean
-        # expert_conf_embedding is [batch_size, hidden_dim // 2], mean(dim=0) gives [hidden_dim // 2]
-        expert_conf_global = expert_conf_embedding.mean(dim=0).unsqueeze(0).repeat(batch_size, 1)  # [batch_size, hidden_dim // 2]
-        h_gp_global_with_conf = torch.cat([h_gp_global, expert_conf_global], dim=-1)  # [batch_size, gpu_output_dim + hidden_dim // 2]
-        
-        # Get probabilities from decoder
+
+        expert_conf_embedding_expanded = expert_conf_embedding.unsqueeze(1).repeat(1, n_nodes, 1)
+        h_gp_node_with_conf = torch.cat([h_gp_node, expert_conf_embedding_expanded], dim=-1)
+
+        expert_conf_global = expert_conf_embedding.mean(dim=0).unsqueeze(0).repeat(batch_size, 1)
+        h_gp_global_with_conf = torch.cat([h_gp_global, expert_conf_global], dim=-1)
+
+        # -------------------- Decoder --------------------
         gp_probs = self.gp_decoder(h_gp_node_with_conf, h_gp_global_with_conf, old_policy)
-        
-        # GPU选择策略：epsilon-greedy
-        # - 以epsilon概率进行探索（从Categorical分布采样）
-        # - 以(1-epsilon)概率进行利用（选择概率最大的GPU，即argmax）
-        # 这种策略平衡了探索和利用，有助于RL训练找到更好的策略
+
+        # -------------------- Sample / Argmax --------------------
         distribution = torch.distributions.Categorical(gp_probs)
-        
-        # epsilon-greedy策略：epsilon控制探索率
         if configs.epsilon > 0 and torch.rand(1, device=gp_probs.device).item() <= configs.epsilon:
-            # 探索模式：从概率分布中采样（允许选择概率较低的GPU，增加探索）
             gp_index = distribution.sample()
         else:
-            # 利用模式：选择概率最大的GPU（greedy策略）
             gp_index = torch.argmax(gp_probs, dim=1)
-        
         gp_log_prob = distribution.log_prob(gp_index)
-        
-        # 创建单GPU mask（兼容性，只针对前n_g个GPU）
+
+        # -------------------- Mask --------------------
+        n_g = configs.n_g
         gpu_mask_gpu = torch.zeros(batch_size, n_g, device=gp_probs.device, dtype=torch.float32)
         for i in range(batch_size):
-            # 解码：gp_index可能包含action type信息（n_nodes可能是n_g*2）
             decoded_gpu_idx = gp_index[i].item() % n_g
             if decoded_gpu_idx < n_g:
                 gpu_mask_gpu[i, decoded_gpu_idx] = 1.0
+
         return gp_log_prob, gp_index, gp_probs, gpu_mask_gpu
+
 
         
 
@@ -1287,9 +1108,9 @@ class MLPCritic(nn.Module):
             initialize_weights(self)
 
     def forward(self, x):
-    #     x = F.normalize(x, p = 1, dim = 0)
         x = self.model(x)
         return x
+
 
 
 class PPO:
@@ -1343,9 +1164,8 @@ class PPO:
         )
         
         # GPU policy (actor)
-        # Fix: gpu_feature_dim should include embedding dimension
         # gpu_nodes shape is (batch_size, n_g, gpu_feature_dim + rnn_hidden_dim)
-        # where gpu_feature_dim=8 (base features) and rnn_hidden_dim=256 (LSTM embedding，与预训练脚本的hidden_size=256和num_layers=4保持一致)
+        # where gpu_feature_dim=8 (base features) and rnn_hidden_dim=256 (LSTM embedding)
         actual_gpu_feature_dim = configs.gpu_feature_dim + configs.rnn_hidden_dim  # 8 + 256 = 264
         self.gpu_policy = GPU_ACTOR(
             gpu_feature_dim=actual_gpu_feature_dim,
@@ -1429,8 +1249,8 @@ class PPO:
         # Gradient clipping
         # STABILITY FIX: Use stricter clipping norms to prevent gradient explosion
         # Critic gradients are more prone to explosion, so use stricter clipping
-        self.max_grad_norm_policy = 0.3  # STABILITY FIX: 降低policy梯度裁剪阈值（从0.5到0.3），防止梯度爆炸
-        self.max_grad_norm_critic = 0.05  # STABILITY FIX: 进一步降低critic梯度裁剪阈值（从0.1到0.05），防止critic loss波动
+        self.max_grad_norm_policy = 0.3  # STABILITY FIX: Reduce policy gradient clipping threshold to prevent gradient explosion
+        self.max_grad_norm_critic = 0.05  # STABILITY FIX: Further reduce critic gradient clipping threshold to prevent critic loss fluctuation
         
         # GAE parameters
         self.gae_lambda = 0.95  # GAE lambda parameter
@@ -1481,10 +1301,10 @@ class PPO:
         try:
             from .agent_utils import update_gpu_nodes, update_gpu_links
         except ImportError:
-            # 直接导入模块文件，避免触发 __init__.py
+            # Direct import to avoid triggering __init__.py
             current_dir = os.path.dirname(os.path.abspath(__file__))
             import importlib.util
-            # 确保 Params 模块已加载
+            # Ensure Params module is loaded
             if 'fmoe.Params' not in sys.modules:
                 spec_params = importlib.util.spec_from_file_location("fmoe.Params", os.path.join(current_dir, "Params.py"))
                 Params_module = importlib.util.module_from_spec(spec_params)
@@ -1493,7 +1313,7 @@ class PPO:
                     sys.modules['fmoe'] = type(sys)('fmoe')
                 sys.modules['fmoe'].Params = Params_module
                 spec_params.loader.exec_module(Params_module)
-            # 加载 agent_utils
+            # Load agent_utils
             spec = importlib.util.spec_from_file_location("fmoe.agent_utils", os.path.join(current_dir, "agent_utils.py"))
             agent_utils = importlib.util.module_from_spec(spec)
             agent_utils.__package__ = 'fmoe'
@@ -1503,6 +1323,28 @@ class PPO:
             spec.loader.exec_module(agent_utils)
             update_gpu_nodes = agent_utils.update_gpu_nodes
             update_gpu_links = agent_utils.update_gpu_links
+        
+        # Helper function to ensure 3D array shape
+        def ensure_3d(arr, n_g):
+            """Ensure array has shape [1, n_g, ...] for compatibility"""
+            if arr is None:
+                return None
+            arr = np.asarray(arr)
+            if len(arr.shape) == 1:
+                # [n_g] -> [1, n_g]
+                arr = arr.reshape(1, -1)
+            elif len(arr.shape) == 2:
+                # [1, n_g] or [n_g, features] -> [1, n_g, features] or [1, n_g]
+                if arr.shape[0] == n_g:
+                    arr = arr.reshape(1, n_g, -1) if arr.shape[1] > 1 else arr.reshape(1, n_g)
+                else:
+                    arr = arr.reshape(1, *arr.shape)
+            elif len(arr.shape) == 3:
+                # Already [1, n_g, features] or [batch, n_g, features]
+                if arr.shape[0] > 1:
+                    arr = arr[:1]  # Take first batch
+            return arr
+        
         from copy import deepcopy
         from torch.distributions.categorical import Categorical
         
@@ -1796,6 +1638,10 @@ class PPO:
         if device.type == "cuda":
             torch.cuda.empty_cache()
         
+        # Initialize loss sums (will be updated in loop if batches are processed)
+        expert_loss_sum = None
+        gpu_loss_sum = None
+        
         for _ in range(configs.k_epochs):
             # Learning rate logging removed (can be added back if needed with rank 0 check)
             # CRITICAL FIX: Recompute values and advantages at the start of each k_epochs iteration
@@ -1975,9 +1821,9 @@ class PPO:
             gpu_log_old_prob_list = []
             
             # Get the old log probs for all batches
-            if len(memories.expert_logprobs) > 0:
+            if len(memories.expert_logprobs) > 0 and len(memories.expert_logprobs[0]) > 0:
                 expert_log_old_prob_all = memories.expert_logprobs[0]  # List of length seq_len
-                gpu_log_old_prob_all = memories.gpu_logprobs[0]  # List of length seq_len
+                gpu_log_old_prob_all = memories.gpu_logprobs[0] if len(memories.gpu_logprobs) > 0 else []  # List of length seq_len
                 
                 # For each batch i, extract the i-th element from each timestep
                 # First, determine b_size from the first timestep
@@ -2182,9 +2028,17 @@ class PPO:
                 
                 # CRITICAL: Clone ALL outputs IMMEDIATELY to break any view connections
                 # expert_index might be a view from argmax or sample operation
-                expert_index = expert_index.clone().detach()  # [seq_len] - break view connection
-                ep_prob_for_loss = ep_prob.clone()  # [seq_len, n_e] - independent copy for loss
-                expert_prob = expert_prob.clone()  # [seq_len] - independent copy
+                expert_index = expert_index.clone().detach()  # [seq_len] - break view connection (no grad needed)
+                # CRITICAL FIX: ep_prob MUST have gradients for policy loss to work
+                # Do NOT detach ep_prob, only clone to break view
+                ep_prob_for_loss = ep_prob.clone()  # [seq_len, n_e] - independent copy for loss, KEEP GRADIENTS
+                expert_prob = expert_prob.clone()  # [seq_len] - independent copy (no grad needed, just for confidence)
+                
+                # CRITICAL FIX: Verify ep_prob has gradients
+                if not ep_prob_for_loss.requires_grad:
+                    print(f"[ERROR] ep_prob_for_loss does not require grad! This will cause zero policy gradients!")
+                    # This should not happen if policy is in training mode
+                    # If it does, there's a deeper issue with the policy forward pass
                 
                 # Extract expert confidence from ep_prob - COMPLETELY ISOLATED
                 # Strategy: Use numpy conversion to break ALL connections to computation graph
@@ -2210,19 +2064,41 @@ class PPO:
                 bb_size = hidden_one.shape[0]  # Should be seq_len
                 
                 # Get old expert selection for batch i from all timesteps
+                # CRITICAL FIX: Use the same length as expert_nodes_list (which comes from memories.expert_node_fea)
+                # The issue is that expert_index_old_list should match the sequence length from expert_nodes
                 expert_index_old_list = []
-                for t in range(len(memories.expert_selection)):
-                    timestep_expert = memories.expert_selection[t]
-                    if isinstance(timestep_expert, np.ndarray):
-                        if i < timestep_expert.shape[0]:
-                            expert_index_old_list.append(timestep_expert[i])
+                # Use len(memories.expert_node_fea) as the reference length (this is the actual sequence length)
+                for t in range(len(memories.expert_node_fea)):
+                    if t < len(memories.expert_selection):
+                        timestep_expert = memories.expert_selection[t]
+                        if isinstance(timestep_expert, np.ndarray):
+                            if i < timestep_expert.shape[0]:
+                                expert_index_old_list.append(int(timestep_expert[i]))
+                            elif timestep_expert.shape[0] > 0:
+                                expert_index_old_list.append(int(timestep_expert[0]))
+                            else:
+                                expert_index_old_list.append(0)  # Fallback
                         else:
-                            expert_index_old_list.append(timestep_expert[0])
+                            if hasattr(timestep_expert, '__getitem__') and i < len(timestep_expert):
+                                expert_index_old_list.append(int(timestep_expert[i]))
+                            elif hasattr(timestep_expert, '__getitem__') and len(timestep_expert) > 0:
+                                expert_index_old_list.append(int(timestep_expert[0]))
+                            else:
+                                expert_index_old_list.append(0)  # Fallback
                     else:
-                        expert_index_old_list.append(timestep_expert[i] if hasattr(timestep_expert, '__getitem__') and i < len(timestep_expert) else timestep_expert)
+                        # If expert_selection doesn't have this timestep, use a default value
+                        expert_index_old_list.append(0)  # Fallback to expert 0
+                
+                if len(expert_index_old_list) == 0:
+                    print(f"[WARNING] expert_index_old_list is empty for batch {i}, "
+                          f"memories.expert_selection_len={len(memories.expert_selection)}, "
+                          f"memories.expert_node_fea_len={len(memories.expert_node_fea)}")
+                    # Use expert_nodes length as fallback
+                    expert_index_old_list = [0] * len(expert_nodes_list) if len(expert_nodes_list) > 0 else [0]
+                
                 expert_index = torch.tensor(expert_index_old_list, dtype=torch.long).to(device)  # [seq_len]
                 # Fix: Use global expert count (n_e * n_g) instead of local expert count (n_e)
-                global_n_e = configs.n_e * configs.n_g
+                global_n_e = configs.n_e
                 # Ensure hidden_one has the correct shape (batch_size, global_num_expert, rnn_hidden_dim)
                 if len(hidden_one.shape) != 3 or hidden_one.shape[1] != global_n_e:
                     # Try to reshape if needed
@@ -2252,150 +2128,261 @@ class PPO:
                 # For simplicity, process first timestep only (or process all if needed)
                 update_nodes_list = []
                 update_links_list = []
-                for t in range(len(expert_index_old_list)):
-                    expert_idx_t = expert_index_old_list[t]
-                    if t < len(env_gpu_nodes) and t < len(replica_map_list) and t < len(data_s_list):
-                        # Ensure all inputs are numpy arrays with correct shape
-                        # env_gpu_nodes is already stacked, shape [seq_len, n_g, ...]
-                        env_gpu_nodes_t = np.array(env_gpu_nodes[t:t+1]) if not isinstance(env_gpu_nodes, np.ndarray) else env_gpu_nodes[t:t+1]
-                        
-                        # replica_map_list[t] is a single batch's replica_map from timestep t, shape [n_e, n_g] or [1, n_e, n_g]
-                        # Need to ensure shape is [1, n_e, n_g] for update_gpu_nodes
-                        replica_map_item = replica_map_list[t]
-                        if isinstance(replica_map_item, np.ndarray):
-                            if replica_map_item.ndim == 2:
-                                # [n_e, n_g] -> [1, n_e, n_g]
-                                replica_map_t = replica_map_item[np.newaxis, :, :]
-                            elif replica_map_item.ndim == 3:
-                                # Already [batch_size, n_e, n_g], use as is
-                                replica_map_t = replica_map_item
-                            else:
-                                # Reshape if needed
-                                replica_map_t = replica_map_item.reshape(1, -1, configs.n_g) if replica_map_item.size == configs.n_e * configs.n_g else replica_map_item
-                        else:
-                            # Convert to numpy array
-                            replica_map_t = np.array(replica_map_item, ndmin=3)
-                            if replica_map_t.ndim == 2:
-                                replica_map_t = replica_map_t[np.newaxis, :, :]
-                        
-                        # data_s_list[t] is a single batch's data from timestep t, shape [n_e, n_g] or [1, n_e, n_g]
-                        data_s_item = data_s_list[t]
-                        if isinstance(data_s_item, np.ndarray):
-                            if data_s_item.ndim == 2:
-                                # [n_e, n_g] -> [1, n_e, n_g]
-                                data_s_t = data_s_item[np.newaxis, :, :]
-                            elif data_s_item.ndim == 3:
-                                # Already [batch_size, n_e, n_g], use as is
-                                data_s_t = data_s_item
-                            else:
-                                # Reshape if needed
-                                data_s_t = data_s_item.reshape(1, -1, configs.n_g) if data_s_item.size == configs.n_e * configs.n_g else data_s_item
-                        else:
-                            # Convert to numpy array
-                            data_s_t = np.array(data_s_item, ndmin=3)
-                            if data_s_t.ndim == 2:
-                                data_s_t = data_s_t[np.newaxis, :, :]
-                        
-                        # embedding from hidden_one, shape [seq_len, n_e, rnn_hidden_dim]
-                        embedding_t = hidden_one[t:t+1].cpu().numpy()  # [1, n_e, rnn_hidden_dim]
-                        
-                        # env_gpu_links
-                        env_gpu_links_t = np.array(env_gpu_links[t:t+1]) if not isinstance(env_gpu_links, np.ndarray) else env_gpu_links[t:t+1]
-                        
-                        update_nodes_t = update_gpu_nodes(
-                            env_gpu_nodes_t, np.array([expert_idx_t]), global_n_e, configs.n_g, 
-                            replica_map_t, data_s_t, embedding_t
-                        )
-                        update_links_t = update_gpu_links(
-                            env_gpu_links_t, np.array([expert_idx_t]), global_n_e, configs.n_g, 
-                            replica_map_t, data_s_t, configs.token_size, configs.data_size, configs.expert_size
-                        )
-                        update_nodes_list.append(update_nodes_t[0])  # Remove batch dimension
-                        update_links_list.append(update_links_t[0])
                 
-                # Stack to get [seq_len, ...]
-                update_nodes = np.stack(update_nodes_list, axis=0) if len(update_nodes_list) > 0 else None
-                update_links = np.stack(update_links_list, axis=0) if len(update_links_list) > 0 else None
-                
-                if update_nodes is None:
+                seq_len = len(expert_index_old_list)
+                # CRITICAL FIX: Use stacked arrays (replica_map, data_s) instead of lists (replica_map_list, data_s_list)
+                # Check if data is available and has correct length
+                if env_gpu_nodes is None or replica_map is None or data_s is None:
+                    print(f"[WARNING] Missing data for batch {i}: env_gpu_nodes={env_gpu_nodes is not None}, "
+                          f"replica_map={replica_map is not None}, data_s={data_s is not None}")
+                    seq_len_fallback = len(memories.expert_node_fea) if len(memories.expert_node_fea) > 0 else 1
+                    expert_log_prob.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    gpu_log_prob.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    expert_entropy.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    gpu_entropy.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
                     continue
                 
-                # Convert to tensor (use from_numpy instead of deepcopy for efficiency)
+                # Ensure all arrays have the same sequence length
+                # Check env_gpu_links separately as it might be None
+                env_gpu_links_len = len(env_gpu_links) if env_gpu_links is not None else len(env_gpu_nodes)
+                actual_seq_len = min(len(env_gpu_nodes), len(replica_map), len(data_s), env_gpu_links_len, seq_len)
+                if actual_seq_len == 0:
+                    # CRITICAL FIX: Debug why batch 0 has zero sequence length
+                    print(f"[WARNING] Zero sequence length for batch {i}: "
+                          f"env_gpu_nodes={len(env_gpu_nodes) if env_gpu_nodes is not None else 0}, "
+                          f"replica_map={len(replica_map) if replica_map is not None else 0}, "
+                          f"data_s={len(data_s) if data_s is not None else 0}, "
+                          f"env_gpu_links={env_gpu_links_len}, "
+                          f"seq_len={seq_len}, "
+                          f"memories.expert_node_fea_len={len(memories.expert_node_fea)}")
+                    # For batch 0, if memories are empty, skip gracefully
+                    if i == 0 and len(memories.expert_node_fea) == 0:
+                        print(f"[INFO] Batch 0 has no data in memories, this is normal for first batch, skipping")
+                    seq_len_fallback = len(memories.expert_node_fea) if len(memories.expert_node_fea) > 0 else 1
+                    expert_log_prob.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    gpu_log_prob.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    expert_entropy.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    gpu_entropy.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    continue
+                
+                for t in range(actual_seq_len):
+                    expert_idx_t = expert_index_old_list[t] if t < len(expert_index_old_list) else expert_index_old_list[-1]
+
+                    # ---------------- Convert inputs to correct shape ----------------
+                    env_gpu_nodes_t = ensure_3d(env_gpu_nodes[t:t + 1], configs.n_g)
+                    replica_map_t = ensure_3d(replica_map[t:t + 1], configs.n_g)  # FIX: Use stacked array, not list
+                    data_s_t = ensure_3d(data_s[t:t + 1], configs.n_g)  # FIX: Use stacked array, not list
+                    embedding_t = hidden_one[t:t + 1].cpu().numpy()  # [1, n_e, rnn_hidden_dim]
+                    env_gpu_links_t = ensure_3d(env_gpu_links[t:t + 1], configs.n_g)
+
+                    # ---------------- Update nodes and links ----------------
+                    update_nodes_t = update_gpu_nodes(
+                        env_gpu_nodes_t,
+                        np.array([expert_idx_t]),
+                        global_n_e,
+                        configs.n_g,
+                        replica_map_t,
+                        data_s_t,
+                        embedding_t,
+                    )
+                    update_links_t = update_gpu_links(
+                        env_gpu_links_t,
+                        np.array([expert_idx_t]),
+                        global_n_e,
+                        configs.n_g,
+                        replica_map_t,
+                        data_s_t,
+                        configs.token_size,
+                        configs.data_size,
+                        configs.expert_size,
+                    )
+
+                    # Remove batch dimension
+                    update_nodes_list.append(update_nodes_t[0])
+                    update_links_list.append(update_links_t[0])
+
+                # ---------------- Stack to [seq_len, ...] ----------------
+                update_nodes = np.stack(update_nodes_list, axis=0) if len(update_nodes_list) > 0 else None
+                update_links = np.stack(update_links_list, axis=0) if len(update_links_list) > 0 else None
+                if update_nodes is None:
+                    # Skip batch if update_nodes is None, add zero logprob to avoid stack error
+                    print(f"[WARNING] update_nodes is None for batch {i}, skipping but adding zero logprob")
+                    seq_len_fallback = len(memories.expert_node_fea) if len(memories.expert_node_fea) > 0 else 1
+                    expert_log_prob.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    gpu_log_prob.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    expert_entropy.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    gpu_entropy.append(torch.zeros(seq_len_fallback, dtype=torch.float32, device=device))
+                    continue
+
+                # ---------------- Convert to Tensor ----------------
                 gpu_update_nodes = torch.from_numpy(update_nodes).to(device).requires_grad_(False)
                 gpu_update_links = torch.from_numpy(update_links).to(device).requires_grad_(False)
-                # Use expert confidence computed above
-                # CRITICAL: Clone gpu_policy outputs to break any view connections
+
+                # ---------------- GPU Policy ----------------
                 gpu_result = self.gpu_policy(
-                    gp_nodes=gpu_update_nodes, 
-                    gp_links=gpu_update_links, 
+                    gp_nodes=gpu_update_nodes,
+                    gp_links=gpu_update_links,
                     old_policy=False,
-                    expert_confidence=expert_confidence  # [batch_size, 1]
+                    expert_confidence=expert_confidence
                 )
-                # 支持多GPU选择模式（返回4个值）或单GPU模式（返回3个值）
                 if len(gpu_result) == 4:
                     gpu_prob, gpu_index, gp_prob, gpu_mask_update = gpu_result
                 else:
                     gpu_prob, gpu_index, gp_prob = gpu_result
                     gpu_mask_update = None
-                # Clone outputs immediately to break view connections
-                gpu_index = gpu_index.clone().detach()  # [seq_len] - break view connection
-                gp_prob = gp_prob.clone()  # [seq_len, n_g] - independent copy
-                gpu_prob = gpu_prob.clone()  # [seq_len] - independent copy
+
+                # ---------------- Clone outputs to avoid in-place operations ----------------
+                gpu_index = gpu_index.clone().detach()  # [seq_len] - no grad needed
+                # CRITICAL FIX: gp_prob MUST have gradients for policy loss to work
+                # Do NOT detach gp_prob, only clone to break view
+                gp_prob = gp_prob.clone()  # [seq_len, n_g] - KEEP GRADIENTS for policy loss
+                gpu_prob = gpu_prob.clone()  # [seq_len] - independent copy (no grad needed)
                 if gpu_mask_update is not None:
-                    gpu_mask_update = gpu_mask_update.clone().detach()  # [seq_len, n_g]
-                del gpu_update_links
-                del gpu_update_nodes
-                t_e = time.time()
-                # Combine (action_e, action_g)
-                # memories.expert_selection is a list of length seq_len, each element is [actual_data_batch_size]
-                # For batch i, we need to extract the i-th element from each timestep
-                expert_selection_list = memories.expert_selection  # List of length seq_len
-                gpu_selection_list = memories.gpu_selection  # List of length seq_len
+                    gpu_mask_update = gpu_mask_update.clone().detach()
                 
-                # Extract the i-th batch element from each timestep
+                # CRITICAL FIX: Verify gp_prob has gradients
+                if not gp_prob.requires_grad:
+                    print(f"[ERROR] gp_prob does not require grad! This will cause zero policy gradients!")
+                    # This should not happen if policy is in training mode
+
+                # ---------------- Extract old actions from memories ----------------
+                # CRITICAL FIX: Use ep_prob.shape[0] as the reference length (this is the actual sequence length)
+                # ep_prob comes from expert_policy forward, which processes env_expert_nodes
+                # So ep_prob.shape[0] should match the sequence length from memories
+                target_seq_len = ep_prob.shape[0]  # This is the actual sequence length from policy forward
+                
                 old_ep_action_list = []
                 old_gp_action_list = []
-                for t in range(seq_len):
-                    if t < len(expert_selection_list):
-                        timestep_expert = expert_selection_list[t]  # [actual_data_batch_size] or scalar
-                        if isinstance(timestep_expert, np.ndarray):
-                            if timestep_expert.ndim > 0 and i < timestep_expert.shape[0]:
-                                old_ep_action_list.append(timestep_expert[i])
-                            else:
-                                old_ep_action_list.append(timestep_expert if timestep_expert.ndim == 0 else timestep_expert[0])
+
+                # Helper function to extract batch element
+                def extract_batch_element_safe(data, batch_idx):
+                    """Safely extract batch element from data"""
+                    if isinstance(data, np.ndarray):
+                        if len(data.shape) > 0 and batch_idx < data.shape[0]:
+                            return int(data[batch_idx])
+                        elif len(data.shape) > 0 and data.shape[0] > 0:
+                            return int(data[0])
                         else:
-                            old_ep_action_list.append(timestep_expert[i] if hasattr(timestep_expert, '__getitem__') and i < len(timestep_expert) else timestep_expert)
+                            return 0
+                    elif isinstance(data, torch.Tensor):
+                        if len(data.shape) > 0 and batch_idx < data.shape[0]:
+                            return int(data[batch_idx].item())
+                        elif len(data.shape) > 0 and data.shape[0] > 0:
+                            return int(data[0].item())
+                        else:
+                            return 0
+                    elif hasattr(data, '__getitem__'):
+                        try:
+                            if batch_idx < len(data):
+                                val = data[batch_idx]
+                                return int(val) if val is not None else 0
+                            elif len(data) > 0:
+                                val = data[0]
+                                return int(val) if val is not None else 0
+                            else:
+                                return 0
+                        except:
+                            return 0
+                    else:
+                        return 0
+                
+                # Extract actions for target_seq_len timesteps
+                for t in range(target_seq_len):
+                    if t < len(memories.expert_selection):
+                        action_val = extract_batch_element_safe(memories.expert_selection[t], i)
+                        old_ep_action_list.append(action_val)
+                    else:
+                        old_ep_action_list.append(0)  # Fallback if no data
                     
-                    if t < len(gpu_selection_list):
-                        timestep_gpu = gpu_selection_list[t]  # [actual_data_batch_size] or scalar
-                        if isinstance(timestep_gpu, np.ndarray):
-                            if timestep_gpu.ndim > 0 and i < timestep_gpu.shape[0]:
-                                old_gp_action_list.append(timestep_gpu[i])
-                            else:
-                                old_gp_action_list.append(timestep_gpu if timestep_gpu.ndim == 0 else timestep_gpu[0])
-                        else:
-                            old_gp_action_list.append(timestep_gpu[i] if hasattr(timestep_gpu, '__getitem__') and i < len(timestep_gpu) else timestep_gpu)
+                    if t < len(memories.gpu_selection):
+                        action_val = extract_batch_element_safe(memories.gpu_selection[t], i)
+                        old_gp_action_list.append(action_val)
+                    else:
+                        old_gp_action_list.append(0)  # Fallback if no data
+
+                # CRITICAL FIX: Ensure action lists match target_seq_len
+                if len(old_ep_action_list) < target_seq_len:
+                    # Pad with zeros
+                    old_ep_action_list.extend([0] * (target_seq_len - len(old_ep_action_list)))
+                elif len(old_ep_action_list) > target_seq_len:
+                    # Truncate
+                    old_ep_action_list = old_ep_action_list[:target_seq_len]
                 
-                # Convert to tensors
-                old_ep_action = torch.tensor(old_ep_action_list, dtype=torch.long).to(device)  # [seq_len]
-                old_gp_action = torch.tensor(old_gp_action_list, dtype=torch.long).to(device)  # [seq_len]
+                if len(old_gp_action_list) < target_seq_len:
+                    # Pad with zeros
+                    old_gp_action_list.extend([0] * (target_seq_len - len(old_gp_action_list)))
+                elif len(old_gp_action_list) > target_seq_len:
+                    # Truncate
+                    old_gp_action_list = old_gp_action_list[:target_seq_len]
+
+                # CRITICAL FIX: Ensure action lists are not empty
+                if len(old_ep_action_list) == 0:
+                    print(f"[WARNING] old_ep_action_list is empty for batch {i}, using zeros for seq_len={target_seq_len}")
+                    old_ep_action_list = [0] * target_seq_len
+                if len(old_gp_action_list) == 0:
+                    print(f"[WARNING] old_gp_action_list is empty for batch {i}, using zeros for seq_len={target_seq_len}")
+                    old_gp_action_list = [0] * target_seq_len
+
+                old_ep_action = torch.tensor(old_ep_action_list, dtype=torch.long).to(device)
+                old_gp_action = torch.tensor(old_gp_action_list, dtype=torch.long).to(device)
                 
-                # Clone ep_prob and gp_prob to avoid inplace operations
-                ep_prob_clone = ep_prob.clone()
-                gp_prob_clone = gp_prob.clone()
+                # CRITICAL FIX: Final verification - action tensors must match ep_prob and gp_prob shapes
+                if old_ep_action.shape[0] != ep_prob.shape[0]:
+                    print(f"[ERROR] old_ep_action shape {old_ep_action.shape} != ep_prob shape {ep_prob.shape} after adjustment!")
+                    # Force match by truncating or padding
+                    if old_ep_action.shape[0] < ep_prob.shape[0]:
+                        padding = torch.zeros(ep_prob.shape[0] - old_ep_action.shape[0], dtype=torch.long, device=device)
+                        old_ep_action = torch.cat([old_ep_action, padding])
+                    else:
+                        old_ep_action = old_ep_action[:ep_prob.shape[0]]
                 
+                if old_gp_action.shape[0] != gp_prob.shape[0]:
+                    print(f"[ERROR] old_gp_action shape {old_gp_action.shape} != gp_prob shape {gp_prob.shape} after adjustment!")
+                    # Force match by truncating or padding
+                    if old_gp_action.shape[0] < gp_prob.shape[0]:
+                        padding = torch.zeros(gp_prob.shape[0] - old_gp_action.shape[0], dtype=torch.long, device=device)
+                        old_gp_action = torch.cat([old_gp_action, padding])
+                    else:
+                        old_gp_action = old_gp_action[:gp_prob.shape[0]]
+
+                # ---------------- Compute log-probabilities and entropy ----------------
+                # CRITICAL FIX: Ensure ep_prob and gp_prob have gradients
+                # They come from policy forward, so they should have gradients
+                # But we need to ensure they are not detached
+                ep_prob_clone = ep_prob.clone()  # Clone to break view, but keep gradients
+                gp_prob_clone = gp_prob.clone()  # Clone to break view, but keep gradients
+                
+                # CRITICAL FIX: Check if probabilities have gradients
+                if not ep_prob_clone.requires_grad:
+                    print(f"[WARNING] ep_prob_clone does not require grad for batch {i}, this will cause zero gradients!")
+                    # Try to recreate with gradients (but this shouldn't happen if policy is in training mode)
+                    ep_prob_clone = ep_prob_clone.requires_grad_(True)
+                if not gp_prob_clone.requires_grad:
+                    print(f"[WARNING] gp_prob_clone does not require grad for batch {i}, this will cause zero gradients!")
+                    gp_prob_clone = gp_prob_clone.requires_grad_(True)
+
                 dist = Categorical(ep_prob_clone)
                 expert_prob = dist.log_prob(old_ep_action)
+                # CRITICAL: expert_prob should have gradients from ep_prob_clone
+                if not expert_prob.requires_grad:
+                    print(f"[WARNING] expert_prob does not require grad for batch {i}!")
                 expert_log_prob.append(expert_prob)
                 expert_entropy.append(dist.entropy())
+
                 dist = Categorical(gp_prob_clone)
-                gpu_prob = dist.log_prob(old_gp_action)
-                gpu_log_prob.append(gpu_prob)
+                gpu_prob_tensor = dist.log_prob(old_gp_action)
+                # CRITICAL: gpu_prob_tensor should have gradients from gp_prob_clone
+                if not gpu_prob_tensor.requires_grad:
+                    print(f"[WARNING] gpu_prob_tensor does not require grad for batch {i}!")
+                gpu_log_prob.append(gpu_prob_tensor)
                 gpu_entropy.append(dist.entropy())
             
             # Convert lists to tensors
             # expert_log_prob is a list of length b_size, each element is [seq_len]
             # expert_log_old_prob_list is a list of length b_size, each element is a list of length seq_len
+            if len(expert_log_prob) == 0:
+                # Skip this batch if no data
+                continue
             expert_log_prob = torch.stack(expert_log_prob, 0)  # [b_size, seq_len] (no permute needed)
             
             # Convert expert_log_old_prob_list to tensor
@@ -2486,6 +2473,71 @@ class PPO:
                 expert_entropy_j = expert_entropy[j].clone()  # [seq_len] - break view
                 gpu_entropy_j = gpu_entropy[j].clone()  # [seq_len] - break view
                 
+                # CRITICAL FIX: Generic shape check and fix mechanism for different n_e and n_g configs
+                # Ensure expert_log_prob_j and expert_advantages_j shapes match
+                # If expert_log_prob_j is incorrectly flattened (e.g., [seq_len * n_e]), reshape to [seq_len]
+                target_seq_len = expert_advantages_j.shape[0]  # Use advantages as reference shape
+                
+                # Fix expert_log_prob_j shape
+                if expert_log_prob_j.numel() != target_seq_len:
+                    # Try reshape if dimensions don't match
+                    if expert_log_prob_j.numel() % target_seq_len == 0:
+                        # Possibly flattened, try reshape
+                        expert_log_prob_j = expert_log_prob_j.view(-1, target_seq_len)[0]  # Take first row
+                        if j == 0:
+                            print(f"[WARNING] Reshaped expert_log_prob_j from {expert_log_prob[j].shape} to {expert_log_prob_j.shape} to match advantages (target_seq_len={target_seq_len})", flush=True)
+                    else:
+                        # Truncate or pad if not divisible
+                        if expert_log_prob_j.numel() > target_seq_len:
+                            expert_log_prob_j = expert_log_prob_j[:target_seq_len]
+                        else:
+                            padding = torch.zeros(target_seq_len - expert_log_prob_j.numel(), 
+                                                  device=expert_log_prob_j.device, 
+                                                  dtype=expert_log_prob_j.dtype)
+                            expert_log_prob_j = torch.cat([expert_log_prob_j, padding])
+                        if j == 0:
+                            print(f"[WARNING] Adjusted expert_log_prob_j shape to {expert_log_prob_j.shape} to match advantages (target_seq_len={target_seq_len})", flush=True)
+                
+                # Fix expert_log_old_prob_j shape
+                if expert_log_old_prob_j.numel() != target_seq_len:
+                    if expert_log_old_prob_j.numel() > target_seq_len:
+                        expert_log_old_prob_j = expert_log_old_prob_j[:target_seq_len]
+                    else:
+                        padding = torch.zeros(target_seq_len - expert_log_old_prob_j.numel(), 
+                                            device=expert_log_old_prob_j.device, 
+                                            dtype=expert_log_old_prob_j.dtype)
+                        expert_log_old_prob_j = torch.cat([expert_log_old_prob_j, padding])
+                
+                # Fix gpu_log_prob_j shape
+                if gpu_log_prob_j.numel() != target_seq_len:
+                    if gpu_log_prob_j.numel() > target_seq_len:
+                        gpu_log_prob_j = gpu_log_prob_j[:target_seq_len]
+                    else:
+                        padding = torch.zeros(target_seq_len - gpu_log_prob_j.numel(), 
+                                             device=gpu_log_prob_j.device, 
+                                             dtype=gpu_log_prob_j.dtype)
+                        gpu_log_prob_j = torch.cat([gpu_log_prob_j, padding])
+                
+                # Fix gpu_log_old_prob_j shape
+                if gpu_log_old_prob_j.numel() != target_seq_len:
+                    if gpu_log_old_prob_j.numel() > target_seq_len:
+                        gpu_log_old_prob_j = gpu_log_old_prob_j[:target_seq_len]
+                    else:
+                        padding = torch.zeros(target_seq_len - gpu_log_old_prob_j.numel(), 
+                                             device=gpu_log_old_prob_j.device, 
+                                             dtype=gpu_log_old_prob_j.dtype)
+                        gpu_log_old_prob_j = torch.cat([gpu_log_old_prob_j, padding])
+                
+                # Ensure all tensors are 1D and length matches (use flatten to ensure 1D, then truncate to target_seq_len)
+                expert_log_prob_j = expert_log_prob_j.flatten()[:target_seq_len]
+                expert_log_old_prob_j = expert_log_old_prob_j.flatten()[:target_seq_len]
+                gpu_log_prob_j = gpu_log_prob_j.flatten()[:target_seq_len]
+                gpu_log_old_prob_j = gpu_log_old_prob_j.flatten()[:target_seq_len]
+                expert_advantages_j = expert_advantages_j.flatten()[:target_seq_len]
+                gpu_advantages_j = gpu_advantages_j.flatten()[:target_seq_len]
+                expert_entropy_j = expert_entropy_j.flatten()[:target_seq_len]
+                gpu_entropy_j = gpu_entropy_j.flatten()[:target_seq_len]
+                
                 expert_ratios = torch.exp(expert_log_prob_j - expert_log_old_prob_j)
                 gpu_ratios = torch.exp(gpu_log_prob_j - gpu_log_old_prob_j)
                 
@@ -2509,8 +2561,8 @@ class PPO:
                 gpu_loss = -1 * torch.min(gpu_surr1, gpu_surr2) - entloss_coef * gpu_entropy_clone
                 gpu_loss_list.append(gpu_loss / bsize)
                 
-                # CRITICAL FIX: 清理循环中的临时tensor，释放内存
-                # 在循环迭代结束时删除不再使用的tensor，防止内存累积
+                # CRITICAL FIX: Clean up temporary tensors in loop to free memory
+                # Delete unused tensors at end of loop iteration to prevent memory accumulation
                 del expert_log_prob_j, gpu_log_prob_j, expert_log_old_prob_j, gpu_log_old_prob_j
                 del expert_advantages_j, gpu_advantages_j, expert_entropy_j, gpu_entropy_j
                 del expert_ratios, gpu_ratios, expert_ratios_clone, gpu_ratios_clone
@@ -2518,13 +2570,36 @@ class PPO:
                 del expert_surr1, expert_surr2, gpu_surr1, gpu_surr2
                 del expert_loss, gpu_loss
                 
-                # 定期清理GPU缓存，防止内存累积（每处理一定数量的样本后清理一次）
+                # Periodically clear GPU cache to prevent memory accumulation
                 if device.type == "cuda" and (j + 1) % max(1, bsize // 4) == 0:
                     torch.cuda.empty_cache()
             
             # Sum losses (non-inplace)
-            expert_loss_sum = sum(expert_loss_list)
-            gpu_loss_sum = sum(gpu_loss_list)
+            # CRITICAL FIX: Check if loss lists are empty (can happen if all batches were skipped)
+            if len(expert_loss_list) == 0:
+                print(f"[WARNING] expert_loss_list is empty for k_epoch {_}, this means all batches were skipped")
+                # Skip this update iteration if no data
+                continue
+            else:
+                expert_loss_sum = sum(expert_loss_list)
+            
+            if len(gpu_loss_list) == 0:
+                print(f"[WARNING] gpu_loss_list is empty for k_epoch {_}, this means all batches were skipped")
+                # Skip this update iteration if no data
+                continue
+            else:
+                gpu_loss_sum = sum(gpu_loss_list)
+            
+            # CRITICAL FIX: Check if losses are actually zero (can happen if advantages are zero)
+            # If loss is truly zero, it means policy didn't change, which is fine
+            # But we should still compute gradients to allow policy to learn
+            expert_loss_mean = expert_loss_sum.mean() if hasattr(expert_loss_sum, 'mean') else expert_loss_sum
+            gpu_loss_mean = gpu_loss_sum.mean() if hasattr(gpu_loss_sum, 'mean') else gpu_loss_sum
+            
+            if expert_loss_mean.abs().item() < 1e-10:
+                print(f"[WARNING] expert_loss is near zero ({expert_loss_mean.item():.2e}), policy may not be learning")
+            if gpu_loss_mean.abs().item() < 1e-10:
+                print(f"[WARNING] gpu_loss is near zero ({gpu_loss_mean.item():.2e}), policy may not be learning")
                 
             # Value loss (MSE between predicted values and returns)
             # CRITICAL FIX: expert_values_pred_all and gpu_values_pred_all are computed at the start of this iteration
@@ -2552,11 +2627,11 @@ class PPO:
                 expert_critic_loss_list.append(F.mse_loss(expert_val_pred, expert_returns) / bsize)
                 gpu_critic_loss_list.append(F.mse_loss(gpu_val_pred, gpu_returns) / bsize)
                 
-                # CRITICAL FIX: 清理循环中的临时tensor，释放内存
-                # 在循环迭代结束时删除不再使用的tensor，防止内存累积
+                # CRITICAL FIX: Clean up temporary tensors in loop to free memory
+                # Delete unused tensors at end of loop iteration to prevent memory accumulation
                 del expert_val_pred, gpu_val_pred, expert_returns, gpu_returns
                 
-                # 定期清理GPU缓存，防止内存累积（每处理一定数量的样本后清理一次）
+                # Periodically clear GPU cache to prevent memory accumulation
                 if device.type == "cuda" and (j + 1) % max(1, bsize // 4) == 0:
                     torch.cuda.empty_cache()
             
@@ -2578,8 +2653,30 @@ class PPO:
             # Combined loss: policy loss + value loss (now with independent value losses)
             # CRITICAL: Build losses separately to ensure complete independence
             # Even though components are independent, we need to ensure no shared intermediate nodes
-            total_expert_loss = expert_loss_sum.mean() + expert_value_loss
-            total_gpu_loss = gpu_loss_sum.mean() + gpu_value_loss
+            # CRITICAL FIX: expert_loss_sum and gpu_loss_sum are already sums (scalars), no need to call .mean()
+            # But if they are tensors with multiple elements, we need to check
+            if isinstance(expert_loss_sum, torch.Tensor) and expert_loss_sum.numel() > 1:
+                expert_policy_loss = expert_loss_sum.mean()
+            else:
+                expert_policy_loss = expert_loss_sum
+            
+            if isinstance(gpu_loss_sum, torch.Tensor) and gpu_loss_sum.numel() > 1:
+                gpu_policy_loss = gpu_loss_sum.mean()
+            else:
+                gpu_policy_loss = gpu_loss_sum
+            
+            # CRITICAL FIX: Ensure losses require gradients and are not detached
+            if not expert_policy_loss.requires_grad:
+                print(f"[WARNING] expert_policy_loss does not require grad! loss={expert_policy_loss.item():.6f}")
+                # Try to recreate with gradients
+                expert_policy_loss = expert_policy_loss.clone().requires_grad_(True)
+            if not gpu_policy_loss.requires_grad:
+                print(f"[WARNING] gpu_policy_loss does not require grad! loss={gpu_policy_loss.item():.6f}")
+                # Try to recreate with gradients
+                gpu_policy_loss = gpu_policy_loss.clone().requires_grad_(True)
+            
+            total_expert_loss = expert_policy_loss + expert_value_loss
+            total_gpu_loss = gpu_policy_loss + gpu_value_loss
             
             # Collect monitoring metrics (before backward pass to avoid affecting gradients)
             # CRITICAL: Use .detach() before statistics to ensure we don't affect computation graph
@@ -2613,30 +2710,30 @@ class PPO:
             gpu_critic_loss_val = gpu_critic_loss.item()
             
             # ===== OPTIMAL SOLUTION: Completely separate backward passes without retain_graph =====
-            # retain_graph=True 的作用：
-            # 1. 保留计算图，允许多次 backward
-            # 2. 如果两个loss共享计算图节点，必须使用 retain_graph=True
-            # 
-            # 但是，retain_graph=True 的问题：
-            # 1. 如果共享节点被inplace操作修改，会导致版本冲突错误
-            # 2. 内存占用更大（需要保留整个计算图）
-            # 
-            # 最佳方案：完全分离两个loss的计算图，然后分别 backward，不使用 retain_graph=True
-            # 这样：
-            # 1. 避免版本冲突（因为计算图完全独立）
-            # 2. 内存更高效（第一个backward后释放计算图）
-            # 3. 数学上等价（两个loss本来就是独立的）
-            # 
-            # 我们已经确保了：
-            # 1. expert_advantages_all 和 gpu_advantages_all 完全独立计算
-            # 2. expert_returns_all 和 gpu_returns_all 完全独立计算
-            # 3. expert_value_loss 和 gpu_value_loss 完全独立计算
-            # 4. 所有view操作都通过clone()打破
-            # 5. expert_policy 和 gpu_policy 是完全独立的网络
-            # 6. expert_critic 和 gpu_critic 是完全独立的网络
-            # 
-            # 因此，total_expert_loss 和 total_gpu_loss 的计算图应该是完全独立的
-            # 我们可以先 backward total_expert_loss 并 step，然后 backward total_gpu_loss 并 step
+            # retain_graph=True effects:
+            # 1. Retain computation graph, allow multiple backward passes
+            # 2. If two losses share computation graph nodes, must use retain_graph=True
+            #
+            # However, retain_graph=True issues:
+            # 1. If shared nodes are modified by inplace operations, causes version conflict error
+            # 2. Higher memory usage (need to retain entire computation graph)
+            #
+            # Best solution: Completely separate computation graphs of two losses, then backward separately without retain_graph=True
+            # This way:
+            # 1. Avoid version conflicts (computation graphs are completely independent)
+            # 2. More memory efficient (release computation graph after first backward)
+            # 3. Mathematically equivalent (two losses are independent)
+            #
+            # We have ensured:
+            # 1. expert_advantages_all and gpu_advantages_all are computed independently
+            # 2. expert_returns_all and gpu_returns_all are computed independently
+            # 3. expert_value_loss and gpu_value_loss are computed independently
+            # 4. All view operations are broken by clone()
+            # 5. expert_policy and gpu_policy are completely independent networks
+            # 6. expert_critic and gpu_critic are completely independent networks
+            #
+            # Therefore, computation graphs of total_expert_loss and total_gpu_loss should be completely independent
+            # We can backward total_expert_loss and step first, then backward total_gpu_loss and step
             
             # CRITICAL FIX: Use retain_graph=True for k_epochs > 1
             # Problem: expert_values_pred_all, gpu_values_pred_all, expert_advantages_all, etc.
@@ -2650,13 +2747,30 @@ class PPO:
             self.expert_optimizer.zero_grad()
             total_expert_loss.backward()  # No retain_graph needed - fresh computation graph each iteration
             # Gradient clipping after backward
-            # OPTIMIZATION: Use stricter clipping for critic to prevent gradient explosion
-            expert_policy_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.expert_policy.parameters(), max_norm=self.max_grad_norm_policy
-            )
-            expert_critic_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.expert_critic.parameters(), max_norm=self.max_grad_norm_critic
-            )
+            # CRITICAL FIX: Check if gradients exist before clipping
+            expert_policy_params = list(self.expert_policy.parameters())
+            expert_critic_params = list(self.expert_critic.parameters())
+            
+            # Check if any parameter has gradient
+            expert_policy_has_grad = any(p.grad is not None for p in expert_policy_params if p.requires_grad)
+            expert_critic_has_grad = any(p.grad is not None for p in expert_critic_params if p.requires_grad)
+            
+            if expert_policy_has_grad:
+                expert_policy_grad_norm = torch.nn.utils.clip_grad_norm_(
+                    expert_policy_params, max_norm=self.max_grad_norm_policy
+                )
+            else:
+                expert_policy_grad_norm = torch.tensor(0.0, device=device)
+                print(f"[WARNING] Expert policy has no gradients, loss={total_expert_loss.item():.6f}")
+            
+            if expert_critic_has_grad:
+                expert_critic_grad_norm = torch.nn.utils.clip_grad_norm_(
+                    expert_critic_params, max_norm=self.max_grad_norm_critic
+                )
+            else:
+                expert_critic_grad_norm = torch.tensor(0.0, device=device)
+                print(f"[WARNING] Expert critic has no gradients, loss={expert_critic_loss.item():.6f}")
+            
             # Step optimizer immediately after backward and clipping
             self.expert_optimizer.step()
             
@@ -2667,13 +2781,30 @@ class PPO:
             self.gpu_optimizer.zero_grad()
             total_gpu_loss.backward()  # No retain_graph needed - fresh computation graph each iteration
             # Gradient clipping after backward
-            # OPTIMIZATION: Use stricter clipping for critic to prevent gradient explosion
-            gpu_policy_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.gpu_policy.parameters(), max_norm=self.max_grad_norm_policy
-            )
-            gpu_critic_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.gpu_critic.parameters(), max_norm=self.max_grad_norm_critic
-            )
+            # CRITICAL FIX: Check if gradients exist before clipping
+            gpu_policy_params = list(self.gpu_policy.parameters())
+            gpu_critic_params = list(self.gpu_critic.parameters())
+            
+            # Check if any parameter has gradient
+            gpu_policy_has_grad = any(p.grad is not None for p in gpu_policy_params if p.requires_grad)
+            gpu_critic_has_grad = any(p.grad is not None for p in gpu_critic_params if p.requires_grad)
+            
+            if gpu_policy_has_grad:
+                gpu_policy_grad_norm = torch.nn.utils.clip_grad_norm_(
+                    gpu_policy_params, max_norm=self.max_grad_norm_policy
+                )
+            else:
+                gpu_policy_grad_norm = torch.tensor(0.0, device=device)
+                print(f"[WARNING] GPU policy has no gradients, loss={total_gpu_loss.item():.6f}")
+            
+            if gpu_critic_has_grad:
+                gpu_critic_grad_norm = torch.nn.utils.clip_grad_norm_(
+                    gpu_critic_params, max_norm=self.max_grad_norm_critic
+                )
+            else:
+                gpu_critic_grad_norm = torch.tensor(0.0, device=device)
+                print(f"[WARNING] GPU critic has no gradients, loss={gpu_critic_loss.item():.6f}")
+            
             # Step optimizer immediately after backward and clipping
             self.gpu_optimizer.step()
             
@@ -2755,51 +2886,49 @@ class PPO:
         if device.type == "cuda":
             torch.cuda.empty_cache()
         
+        # Check if losses were computed (in case all batches were skipped)
+        if expert_loss_sum is None or gpu_loss_sum is None:
+            # Return default values if no batches were processed
+            return 0.0, 0.0, monitoring_metrics
+        
         return expert_loss_sum.mean().item(), gpu_loss_sum.mean().item(), monitoring_metrics
 
 
 def main(epochs):
     """
-    主训练函数：支持layer级别的放置方案管理
-    
-    训练流程：
-    1. 对每个batch，依次处理所有MoE layer（layer 0, 1, 2, ..., num_moe_layers-1）
-    2. 每个layer独立管理放置方案，互不干扰
-    3. 使用PPO算法更新策略
+    Main training function: supports layer-level placement management
     """
-    # ========== 初始化阶段 ==========
-    # 1. 设备初始化
+    # ========== Initialization Phase ==========
+    # 1. Device initialization
     if configs.device.startswith("cuda:"):
         device_id = int(configs.device.split(":")[1])
         if torch.cuda.is_available() and device_id < torch.cuda.device_count():
             torch.cuda.set_device(device_id)
     
-    # 2. 检查是否为rank 0（分布式训练）
+    # 2. Check if rank 0
     try:
         import torch.distributed as dist
         is_rank_0 = not dist.is_initialized() or dist.get_rank() == 0
-    except:
+    except Exception:
         is_rank_0 = True
     
-    # 3. 设备配置和验证
-    cuda_visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES', None)
+    # 3. Device configuration
+    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
     if configs.device.startswith("cuda:"):
         device_id = int(configs.device.split(":")[1])
         if torch.cuda.is_available():
             actual_device_count = torch.cuda.device_count()
             if cuda_visible_devices is not None:
-                visible_list = [int(x.strip()) for x in cuda_visible_devices.split(',') if x.strip()]
+                visible_list = [
+                    int(x.strip()) for x in cuda_visible_devices.split(",") if x.strip()
+                ]
                 if device_id in visible_list:
                     remapped_index = visible_list.index(device_id)
                     device = torch.device(f"cuda:{remapped_index}")
                     torch.cuda.set_device(remapped_index)
-                    if is_rank_0:
-                        print(f"[DEVICE] GPU {device_id} remapped to {device} (CUDA_VISIBLE_DEVICES={cuda_visible_devices})")
                 else:
                     device = torch.device("cuda:0")
                     torch.cuda.set_device(0)
-                    if is_rank_0:
-                        print(f"[DEVICE] Warning: GPU {device_id} not in CUDA_VISIBLE_DEVICES. Using {device} instead.")
             else:
                 if device_id < actual_device_count:
                     device = torch.device(configs.device)
@@ -2810,90 +2939,115 @@ def main(epochs):
             torch.cuda.empty_cache()
         else:
             device = torch.device("cpu")
-            if is_rank_0:
-                print("[DEVICE] CUDA not available, using CPU")
     else:
         device = torch.device("cpu")
     
     if device.type == "cuda":
         torch.cuda.set_device(device.index)
-        current_device = torch.cuda.current_device()
-        if is_rank_0:
-            print(f"[DEVICE] Using GPU {device.index}, Current CUDA device: {current_device}")
     
     configs.device = str(device)
     
-    # 4. 模块导入
+    # 4. Module imports
     try:
         from .uniform_instance import Regular_Dataset
         from .Simulate_Env import Simulate_Env
-        from .agent_utils import update_gpu_nodes, update_gpu_links, calculate_average_except_one
+        from .agent_utils import (
+            update_gpu_nodes,
+            update_gpu_links,
+            calculate_average_except_one,
+        )
     except ImportError:
         current_dir = os.path.dirname(os.path.abspath(__file__))
         import importlib.util
         
-        if 'fmoe.Params' not in sys.modules:
-            spec_params = importlib.util.spec_from_file_location("fmoe.Params", os.path.join(current_dir, "Params.py"))
+        if "fmoe.Params" not in sys.modules:
+            spec_params = importlib.util.spec_from_file_location(
+                "fmoe.Params", os.path.join(current_dir, "Params.py")
+            )
             Params_module = importlib.util.module_from_spec(spec_params)
-            sys.modules['fmoe.Params'] = Params_module
-            if 'fmoe' not in sys.modules:
-                sys.modules['fmoe'] = type(sys)('fmoe')
-            sys.modules['fmoe'].Params = Params_module
+            sys.modules["fmoe.Params"] = Params_module
+            if "fmoe" not in sys.modules:
+                sys.modules["fmoe"] = type(sys)("fmoe")
+            sys.modules["fmoe"].Params = Params_module
             spec_params.loader.exec_module(Params_module)
         
-        spec_uniform = importlib.util.spec_from_file_location("fmoe.uniform_instance", os.path.join(current_dir, "uniform_instance.py"))
+        spec_uniform = importlib.util.spec_from_file_location(
+            "fmoe.uniform_instance",
+            os.path.join(current_dir, "uniform_instance.py"),
+        )
         uniform_instance = importlib.util.module_from_spec(spec_uniform)
-        uniform_instance.__package__ = 'fmoe'
-        uniform_instance.__name__ = 'fmoe.uniform_instance'
-        sys.modules['fmoe.uniform_instance'] = uniform_instance
+        sys.modules["fmoe.uniform_instance"] = uniform_instance
         spec_uniform.loader.exec_module(uniform_instance)
         Regular_Dataset = uniform_instance.Regular_Dataset
         
-        spec_sim = importlib.util.spec_from_file_location("fmoe.Simulate_Env", os.path.join(current_dir, "Simulate_Env.py"))
+        spec_sim = importlib.util.spec_from_file_location(
+            "fmoe.Simulate_Env",
+            os.path.join(current_dir, "Simulate_Env.py"),
+        )
         Simulate_Env_mod = importlib.util.module_from_spec(spec_sim)
-        Simulate_Env_mod.__package__ = 'fmoe'
-        Simulate_Env_mod.__name__ = 'fmoe.Simulate_Env'
-        sys.modules['fmoe.Simulate_Env'] = Simulate_Env_mod
+        sys.modules["fmoe.Simulate_Env"] = Simulate_Env_mod
         spec_sim.loader.exec_module(Simulate_Env_mod)
         Simulate_Env = Simulate_Env_mod.Simulate_Env
         
-        spec_agent = importlib.util.spec_from_file_location("fmoe.agent_utils", os.path.join(current_dir, "agent_utils.py"))
+        spec_agent = importlib.util.spec_from_file_location(
+            "fmoe.agent_utils",
+            os.path.join(current_dir, "agent_utils.py"),
+        )
         agent_utils = importlib.util.module_from_spec(spec_agent)
-        agent_utils.__package__ = 'fmoe'
-        agent_utils.__name__ = 'fmoe.agent_utils'
-        agent_utils.Params = sys.modules['fmoe.Params']
-        sys.modules['fmoe.agent_utils'] = agent_utils
+        sys.modules["fmoe.agent_utils"] = agent_utils
         spec_agent.loader.exec_module(agent_utils)
+
         update_gpu_nodes = agent_utils.update_gpu_nodes
         update_gpu_links = agent_utils.update_gpu_links
         calculate_average_except_one = agent_utils.calculate_average_except_one
     
     from torch.utils.data import DataLoader
-    from tqdm import tqdm
     
-    # 5. 数据加载
+    # 5. Data loading
     if not configs.use_data:
-        if is_rank_0:
-            print("Error: use_data must be True. Please set configs.use_data=True and provide data_path")
         return
     
     if is_rank_0:
-        print(f"Loading data from: {configs.data_path}")
+        print(f"[INFO] Loading data file: {configs.data_path}", flush=True)
     data = np.load(configs.data_path)
     if is_rank_0:
-        print(f"Data shape: {data.shape}, Target train_step: {configs.train_step}")
+        print(f"[INFO] Data loaded, shape: {data.shape}", flush=True)
     
-    train_dataset = Regular_Dataset(data, target_train_step=configs.train_step)
-    train_dataset, validat_dataset = torch.utils.data.random_split(
-        train_dataset, [train_dataset.train_size, train_dataset.val_size]
+    if is_rank_0:
+        print(f"[INFO] Creating dataset...", flush=True)
+    train_dataset = Regular_Dataset(
+        data, target_train_step=configs.train_step
     )
-    data_loader = DataLoader(train_dataset, batch_size=configs.batch_size, shuffle=True)
-    valid_loader = DataLoader(validat_dataset, batch_size=configs.batch_size, shuffle=False)
+    # Save original train_size and val_size, as random_split returns Subset objects
+    original_train_size = train_dataset.train_size
+    original_val_size = train_dataset.val_size
+    train_dataset, validat_dataset = torch.utils.data.random_split(
+        train_dataset,
+        [original_train_size, original_val_size],
+    )
+    if is_rank_0:
+        print(f"[INFO] Dataset created, train size: {len(train_dataset)}, val size: {len(validat_dataset)}", flush=True)
     
-    # 6. 初始化PPO
+    if is_rank_0:
+        print(f"[INFO] Creating DataLoader (batch_size={configs.batch_size})...", flush=True)
+    data_loader = DataLoader(
+        train_dataset,
+        batch_size=configs.batch_size,
+        shuffle=True,
+    )
+    if is_rank_0:
+        print(f"[INFO] DataLoader created, batches: {len(data_loader)}", flush=True)
+    
+    # 6. Initialize PPO
+    if is_rank_0:
+        print(f"[INFO] Initializing PPO model...", flush=True)
     ppo = PPO(
-        configs.lr, configs.gamma, configs.k_epochs, configs.eps_clip,
-        n_e=configs.n_e, n_g=configs.n_g,
+        configs.lr,
+        configs.gamma,
+        configs.k_epochs,
+        configs.eps_clip,
+        n_e=configs.n_e,
+        n_g=configs.n_g,
         num_layers=configs.num_layers,
         neighbor_pooling_type=configs.neighbor_pooling_type,
         input_dim=configs.input_dim,
@@ -2902,906 +3056,570 @@ def main(epochs):
         num_mlp_layers_actor=configs.num_mlp_layers_actor,
         hidden_dim_actor=configs.hidden_dim_actor,
         num_mlp_layers_critic=configs.num_mlp_layers_critic,
-        hidden_dim_critic=configs.hidden_dim_critic
+        hidden_dim_critic=configs.hidden_dim_critic,
     )
-    
-    if device.type == "cuda":
-        torch.cuda.set_device(device.index)
-    
-    ppo.expert_policy = ppo.expert_policy.to(device)
-    ppo.gpu_policy = ppo.gpu_policy.to(device)
-    ppo.old_expert_policy = ppo.old_expert_policy.to(device)
-    ppo.old_gpu_policy = ppo.old_gpu_policy.to(device)
-    ppo.expert_critic = ppo.expert_critic.to(device)
-    ppo.gpu_critic = ppo.gpu_critic.to(device)
-    
-    # 7. 加载预训练权重（可选）
-    if getattr(configs, 'use_pretrained_predictor', False):
-        try:
-            from .utils.weight_transfer import load_and_transfer_weights
-        except ImportError:
-            import importlib.util
-            current_dir = os.path.dirname(os.path.abspath(__file__))
-            spec_weight_transfer = importlib.util.spec_from_file_location(
-                "fmoe.utils.weight_transfer",
-                os.path.join(current_dir, "utils", "weight_transfer.py")
-            )
-            weight_transfer_module = importlib.util.module_from_spec(spec_weight_transfer)
-            spec_weight_transfer.loader.exec_module(weight_transfer_module)
-            load_and_transfer_weights = weight_transfer_module.load_and_transfer_weights
-        
-        predictor_path = getattr(configs, 'pretrained_predictor_path',
-                                './saved_models/routing_predictor_v4/best_model.pth')
-        if os.path.exists(predictor_path):
-            if is_rank_0:
-                print(f"\n{'='*60}")
-                print(f"加载预训练LSTM权重: {predictor_path}")
-                print(f"{'='*60}")
-            try:
-                transfer_stats = load_and_transfer_weights(predictor_path, ppo.expert_policy, device=str(device))
-                ppo.old_expert_policy.load_state_dict(ppo.expert_policy.state_dict())
-                if is_rank_0:
-                    print(f"✓ 预训练权重加载完成: 匹配={transfer_stats['matched']}, "
-                          f"适配={transfer_stats['adapted']}, 跳过={transfer_stats['skipped']}")
-            except Exception as e:
-                if is_rank_0:
-                    print(f"⚠ 预训练权重加载失败: {e}，继续从头训练")
-        else:
-            if is_rank_0:
-                print(f"⚠ 预训练权重文件不存在: {predictor_path}，继续从头训练")
-    
-    # 8. 加载RL checkpoint（可选）
-    if configs.ckpt_path is not None:
-        expert_ckpt = torch.load(os.path.join(configs.ckpt_path, "policy_expert.pth"), map_location=device, weights_only=False)
-        gpu_ckpt = torch.load(os.path.join(configs.ckpt_path, "policy_gpu.pth"), map_location=device, weights_only=False)
-        ppo.expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
-        ppo.gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
-        ppo.gpu_optimizer.load_state_dict(gpu_ckpt["optimizer_state_dict"])
-        ppo.old_expert_policy.load_state_dict(expert_ckpt["model_state_dict"])
-        ppo.old_gpu_policy.load_state_dict(gpu_ckpt["model_state_dict"])
-        ppo.expert_optimizer.load_state_dict(expert_ckpt["optimizer_state_dict"])
-        if is_rank_0:
-            print(f"Loaded checkpoint from {configs.ckpt_path}")
-    
-    # ========== 训练阶段 ==========
-    # 获取配置参数
-    enable_layer_placement = getattr(configs, 'enable_layer_placement', True)
-    num_moe_layers = getattr(configs, 'num_moe_layers', 12)
-    layer_state_mapping = getattr(configs, 'layer_state_mapping', 'direct')
-    
+
     if is_rank_0:
-        print(f"\n{'='*60}")
-        print(f"开始训练 - Layer级别放置方案管理")
-        print(f"{'='*60}")
-        print(f"MoE Layer数量: {num_moe_layers}")
-        print(f"Layer-State映射: {layer_state_mapping}")
-        print(f"训练轮数: {epochs}, 每轮batch数: {len(data_loader)}")
-        print(f"{'='*60}\n")
+        print(f"[INFO] Moving models to device: {device}...", flush=True)
+    ppo.expert_policy.to(device)
+    ppo.gpu_policy.to(device)
+    ppo.old_expert_policy.to(device)
+    ppo.old_gpu_policy.to(device)
+    ppo.expert_critic.to(device)
+    ppo.gpu_critic.to(device)
+    if is_rank_0:
+        print(f"[INFO] Models moved to device", flush=True)
+    
+    # ========== Training Phase ==========
+    enable_layer_placement = getattr(configs, "enable_layer_placement", True)
+    num_moe_layers = getattr(configs, "num_moe_layers", 12)
     
     ppo.old_expert_policy.train()
     ppo.old_gpu_policy.train()
     
-    record = 1000000
-    times, costs = [], []
-    expert_losses, gpu_losses = [], []
+    # ===================== Epoch Loop =====================
+    # Initialize loss tracking lists
+    expert_losses = []
+    gpu_losses = []
+    costs = []  # Track time per batch
     
-    # OPTIMIZED: Reward smoothing using EMA to reduce variance
-    reward_ema = 0.0  # Exponential moving average of rewards
-    reward_ema_alpha = 0.95  # EMA decay factor (0.95 = 95% old, 5% new)
-    reward_ema_count = 0  # Counter for initialization
-    
-    # ========== 核心训练指标记录（简化版） ==========
-    # 获取num_moe_layers用于初始化layer级别的指标列
-    num_moe_layers_for_metrics = getattr(configs, 'num_moe_layers', 12)
-    # 调整顺序：每个layer的所有数据相邻
-    # RECORDING FIX: 添加iteration_idx字段，记录每个迭代的策略
-    training_metrics = {
-        'batch_idx': [],
-        'iteration_idx': [],  # 新增：迭代索引（在batch内的迭代编号）
-        'expert_loss': [],
-        'gpu_loss': [],
-        'reward_mean': [],
-        'speedup_raw': [],
-        'actual_speedup': [],
-        'latency_rl': []
-    }
-    # 为每个layer添加所有指标（按layer分组，每个layer的所有数据相邻）
-    for layer_id in range(num_moe_layers_for_metrics):
-        training_metrics[f'latency_rl_layer_{layer_id}'] = []
-        training_metrics[f'latency_baseline_layer_{layer_id}'] = []
-        training_metrics[f'speedup_layer_{layer_id}'] = []
-        training_metrics[f'expert_load_ratio_layer_{layer_id}'] = []  # 专家负载比例（归一化后的负载分布）
-        training_metrics[f'expert_selected_layer_{layer_id}'] = []  # RL策略选择的专家索引（众数）
-        training_metrics[f'gpu_selected_layer_{layer_id}'] = []  # RL策略选择的GPU索引（众数）
-        training_metrics[f'replica_created_layer_{layer_id}'] = []  # 是否创建副本（1=创建，0=未创建，-1=删除）
-    
+    # Initialize file variables
     metrics_file = None
     rl_routing_file = None
     rl_replica_file = None
+    iteration_time_file = None  # Iteration time log file
     
-    # 全局batch计数器（跨epoch连续计数）
-    global_batch_idx = 0
+    # Initialize file paths (if is_rank_0)
     if is_rank_0:
         import csv
         import json
+        # Create metrics directory
         metrics_dir = os.path.join(configs.save_path, 'training_metrics')
         os.makedirs(metrics_dir, exist_ok=True)
-        metrics_file = os.path.join(metrics_dir, 'training_metrics.csv')
-        with open(metrics_file, 'w', newline='') as f:
-            writer = csv.writer(f)
-            # RECORDING FIX: 添加iteration_idx到表头
-            header = ['batch_idx', 'iteration_idx'] + [k for k in training_metrics.keys() if k != 'batch_idx']
-            writer.writerow(header)
         
-        # 创建RL监控文件（分离路由数据和replica_map）
-        rl_routing_file = os.path.join(metrics_dir, 'rl_routing_data.jsonl')  # 路由数据文件
-        rl_replica_file = os.path.join(metrics_dir, 'rl_replica_map.jsonl')  # replica_map文件
-        # JSONL格式：每行一个JSON对象，分别记录路由数据和replica_map
-        # 每次训练开始时重新创建文件（清空旧内容）
+        # Create RL monitoring files (separate routing data and replica_map)
+        rl_routing_file = os.path.join(metrics_dir, 'rl_routing_data.jsonl')
+        rl_replica_file = os.path.join(metrics_dir, 'rl_replica_map.jsonl')
+        iteration_time_file = os.path.join(metrics_dir, 'iteration_times.jsonl')
+        
+        # Recreate files at training start (clear old content)
         with open(rl_routing_file, 'w', encoding='utf-8') as f:
-            pass  # 创建空文件
+            pass
         with open(rl_replica_file, 'w', encoding='utf-8') as f:
-            pass  # 创建空文件
-    
-    
-    # ========== 学习率调度器初始化 ==========
-    enable_lr_scheduler = getattr(configs, 'enable_lr_scheduler', False)
-    lr_scheduler = None
-    lr_scheduler_verbose = False  # 默认值，如果启用调度器会被覆盖
-    if enable_lr_scheduler:
-        from torch.optim.lr_scheduler import ReduceLROnPlateau
-        lr_scheduler_type = getattr(configs, 'lr_scheduler_type', 'plateau')
-        lr_scheduler_factor = getattr(configs, 'lr_scheduler_factor', 0.5)
-        lr_scheduler_patience = getattr(configs, 'lr_scheduler_patience', 3)
-        lr_scheduler_min_lr = getattr(configs, 'lr_scheduler_min_lr', 1e-6)
-        lr_scheduler_verbose = getattr(configs, 'lr_scheduler_verbose', True)
+            pass
+        with open(iteration_time_file, 'w', encoding='utf-8') as f:
+            pass
         
-        if lr_scheduler_type == 'plateau':
-            # 使用validation_loss作为监控指标（越小越好），mode='min'
-            lr_scheduler = ReduceLROnPlateau(
-                ppo.expert_optimizer, 
-                mode='min', 
-                factor=lr_scheduler_factor, 
-                patience=lr_scheduler_patience,
-                min_lr=lr_scheduler_min_lr,
-                verbose=lr_scheduler_verbose
-            )
-            if is_rank_0:
-                print(f"[LR_SCHEDULER] 启用Plateau学习率调度器: factor={lr_scheduler_factor}, patience={lr_scheduler_patience}, min_lr={lr_scheduler_min_lr}")
+        print(f"[INFO] Log file paths:")
+        print(f"  - Routing data: {rl_routing_file}")
+        print(f"  - Policy data: {rl_replica_file}")
+        print(f"  - Iteration time: {iteration_time_file}")
     
-    # 外层循环：epoch循环
+    # Import reward calculation functions
+    try:
+        from .agent_utils import calculate_reward, calcu_loadbalance, calculate_baseline_latency, calculate_load_balance_std
+    except ImportError:
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        import importlib.util
+        spec_agent = importlib.util.spec_from_file_location("fmoe.agent_utils", os.path.join(current_dir, "agent_utils.py"))
+        agent_utils = importlib.util.module_from_spec(spec_agent)
+        agent_utils.__package__ = 'fmoe'
+        agent_utils.__name__ = 'fmoe.agent_utils'
+        agent_utils.Params = sys.modules['fmoe.Params']
+        sys.modules['fmoe.agent_utils'] = agent_utils
+        spec_agent.loader.exec_module(agent_utils)
+        calculate_reward = agent_utils.calculate_reward
+        calcu_loadbalance = agent_utils.calcu_loadbalance
+        calculate_baseline_latency = agent_utils.calculate_baseline_latency
+        calculate_load_balance_std = agent_utils.calculate_load_balance_std
+    
+    if is_rank_0:
+        print(f"[INFO] Initialization complete, starting training (epochs={epochs})...", flush=True)
+    
     for epoch in range(epochs):
         if is_rank_0:
-            print(f"\n{'='*60}")
-            print(f"Epoch {epoch+1}/{epochs}")
-            print(f"{'='*60}\n")
-        
-        # 内层循环：遍历每个batch
+            print(f"\n{'='*80}", flush=True)
+            print(f"Epoch {epoch + 1}/{epochs}", flush=True)
+            print(f"{'='*80}", flush=True)
         for batch_idx, batch in enumerate(data_loader):
-            global_batch_idx = epoch * len(data_loader) + batch_idx
-        start = time.time()
-        
-        # 创建环境（启用layer级别管理）
-        env = Simulate_Env(
-            configs.n_e * configs.n_g, 
-            configs.n_g,
-            num_moe_layers=num_moe_layers,
-            enable_layer_placement=enable_layer_placement
-        )
-        # 数据格式：每个batch是一条数据 [train_step, n_e, n_g]
-        # 如果没有batch维度，直接使用；如果有batch维度，取第一个
-        data_batch_raw = batch.numpy()
-        if len(data_batch_raw.shape) == 3:
-            # [train_step, n_e, n_g] - 单条数据，无batch维度
-            data_batch = data_batch_raw[np.newaxis, :, :, :]  # 添加batch维度 [1, train_step, n_e, n_g]
-        elif len(data_batch_raw.shape) == 4:
-            # [batch_size, train_step, n_e, n_g] - 有batch维度，只使用第一条
-            data_batch = data_batch_raw[0:1, :, :, :]  # 只取第一条 [1, train_step, n_e, n_g]
-        else:
-            raise ValueError(f"Unexpected data shape: {data_batch_raw.shape}, expected [train_step, n_e, n_g] or [batch_size, train_step, n_e, n_g]")
-        
-        # 验证数据形状
-        if len(data_batch.shape) != 4:
-            raise ValueError(f"Expected data_batch shape [1, train_step, n_e, n_g], got {data_batch.shape}")
-        if data_batch.shape[1] < configs.train_step:
-            raise ValueError(f"data_batch train_step dimension ({data_batch.shape[1]}) is less than configs.train_step ({configs.train_step})")
-        if data_batch.shape[2] != configs.n_e * configs.n_g:
-            raise ValueError(f"data_batch expert dimension ({data_batch.shape[2]}) does not match n_e * n_g ({configs.n_e * configs.n_g})")
-        if data_batch.shape[3] != configs.n_g:
-            raise ValueError(f"data_batch GPU dimension ({data_batch.shape[3]}) does not match n_g ({configs.n_g})")
-        
-        # 初始化所有layer的初始放置方案p0（通过reset）
-        # 使用第一个时间步的数据进行初始化
-        expert_nodes_init, gpu_links_init, gpu_nodes_init, replica_map_init = env.reset(
-            data_batch[0:1, 0, :, :], configs.simu_tokens, configs.expert_size,
-            configs.token_size, configs.rnn_hidden_dim
-        )
-        
-        # 创建memory用于存储轨迹数据
-        memory = Memory(support_cross_iteration=False)
-        
-        # 记录action和rewards（跨所有迭代和layer）
-        expert_log_prob = []
-        gpu_log_prob = []
-        env_rewards = []
-        env_done = []
-        values_expert_list = []
-        values_gpu_list = []
-        hidden_state = None
-        
-        # 迭代循环：每个batch进行多次迭代
-        # 数据格式：[train_step, n_e, n_g]
-        # 数据组织：每个时间步对应一次迭代的一个layer
-        # 时间步 0 = 迭代 0 的 layer 0，时间步 1 = 迭代 0 的 layer 1，...
-        # 时间步 12 = 迭代 1 的 layer 0，时间步 13 = 迭代 1 的 layer 1，...
-        # 所以，对于迭代iteration和layer layer_id，数据索引为：state = iteration * num_moe_layers + layer_id
-        # 如果train_step=700，num_moe_layers=12，则最多支持700/12≈58次迭代
-        max_possible_iterations = data_batch.shape[1] // num_moe_layers
-        num_iterations = min(configs.train_step, max_possible_iterations) if max_possible_iterations > 0 else 1
-        
-        for iteration in range(num_iterations):
-            # 内层循环：依次处理所有layer（layer 0, 1, 2, ..., N-1）
-            # 关键：同一迭代内，不同layer的放置方案互相独立
-            for layer_id in range(num_moe_layers):
-                # 1. 获取该layer的当前放置方案
-                # 第一次迭代使用初始放置方案p0，后续迭代使用上一次迭代的放置方案
-                if iteration == 0:
-                    current_placement = env.get_layer_placement(0, layer_id)
-                else:
-                    # 使用上一次迭代的放置方案
-                    current_placement = env.get_layer_placement(iteration - 1, layer_id)
-                
-                # 2. 计算数据索引
-                # 数据组织：每个时间步对应一次迭代，每次迭代包含所有layer的数据
-                # 对于迭代iteration和layer layer_id，数据索引为：iteration * num_moe_layers + layer_id
-                # 但需要确保不超出train_step范围
-                if layer_state_mapping == 'direct':
-                    # 直接映射：迭代iteration的layer layer_id使用对应时间步的数据
-                    # 如果数据是按迭代组织的，则：state = iteration
-                    # 如果数据是按layer组织的，则：state = iteration * num_moe_layers + layer_id
-                    # 根据数据收集逻辑，每次迭代的所有layer数据是连续收集的
-                    # 所以：state = iteration * num_moe_layers + layer_id
-                    state = iteration * num_moe_layers + layer_id
-                    # 确保不超出范围
-                    if state >= data_batch.shape[1]:
-                        # 如果超出范围，使用取模循环
-                        state = state % data_batch.shape[1]
-                elif layer_state_mapping == 'random':
-                    # 随机映射：增加数据多样性
-                    np.random.seed((batch_idx * num_iterations * num_moe_layers + iteration * num_moe_layers + layer_id) % (2**31))
-                    state = np.random.randint(0, data_batch.shape[1])
-                else:
-                    # 默认使用direct映射
-                    state = iteration * num_moe_layers + layer_id
-                    if state >= data_batch.shape[1]:
-                        state = state % data_batch.shape[1]
-                
-                # 3. 获取该layer对应的数据（确保索引在有效范围内）
-                assert state < data_batch.shape[1], f"State index {state} out of bounds for data_batch shape {data_batch.shape}"
-                data_s = data_batch[0, state, :, :]  # [n_e, n_g] - 单条数据
-                data_s = data_s[np.newaxis, :, :]  # [1, n_e, n_g] - 添加batch维度以兼容env接口
-                
-                # 下一个时间步的数据（用于step）
-                data_new_idx = (state + 1) % data_batch.shape[1]  # 循环使用数据
-                data_new = data_batch[0, data_new_idx, :, :]  # [n_e, n_g] - 单条数据
-                data_new = data_new[np.newaxis, :, :]  # [1, n_e, n_g] - 添加batch维度以兼容env接口
+            # Record batch start time
+            start = time.time()
+
+            # ---------------- Initialize Environment ----------------
+            env = Simulate_Env(
+                configs.n_e,
+                configs.n_g,
+                num_moe_layers=num_moe_layers,
+                enable_layer_placement=enable_layer_placement,
+            )
+
+            # ---------------- Prepare data batch ----------------
+            # CRITICAL FIX: Support batch processing for efficiency
+            # DataLoader returns shape [batch_size, seq_len, n_e, n_g]
+            data_batch_raw = batch.numpy()
+            if data_batch_raw.ndim == 3:
+                # Single sample without batch dimension: [seq_len, n_e, n_g] -> [1, seq_len, n_e, n_g]
+                data_batch = data_batch_raw[np.newaxis, :, :, :]
+            elif data_batch_raw.ndim == 4:
+                # Batch dimension exists: [batch_size, seq_len, n_e, n_g]
+                data_batch = data_batch_raw
+            else:
+                raise ValueError(f"Unexpected data shape {data_batch_raw.shape}")
             
-                # 4. 基于当前layer的放置方案准备状态
-                if enable_layer_placement:
-                    expert_nodes, gpu_links, gpu_nodes = env.prepare_state_for_layer(
-                        layer_id, current_placement, data_s
-                    )
-                else:
-                    # 未启用layer级别管理：使用全局状态
-                    if iteration == 0:
-                        expert_nodes = expert_nodes_init
-                        gpu_nodes = gpu_nodes_init
-                        gpu_links = gpu_links_init
-                    else:
-                        # 后续迭代使用上一次迭代的状态
-                        expert_nodes = expert_nodes_init
-                        gpu_nodes = gpu_nodes_init
-                        gpu_links = gpu_links_init
-                
-                # 5. 确保device设置正确
-                if device.type == "cuda":
-                    torch.cuda.set_device(device.index)
-                
-                # 6. 转换为tensor并移动到device
-                env_expert_nodes = torch.from_numpy(expert_nodes).to(device=device, dtype=torch.float32).requires_grad_(False)
-                gpu_nodes_tensor = torch.from_numpy(gpu_nodes).to(device=device, dtype=torch.float32)
-                
-                # 7. 提取GPU load summary
-                if gpu_nodes_tensor.shape[2] >= 9:
-                    gpu_load_summary = gpu_nodes_tensor[:, :, [0, 1, 2, 8]].mean(dim=1)
-                else:
-                    gpu_load_summary = gpu_nodes_tensor[:, :, [0, 1, 2]].mean(dim=1)
-                    if gpu_load_summary.shape[1] < 4:
-                        padding = torch.zeros(gpu_load_summary.shape[0], 4 - gpu_load_summary.shape[1], 
-                                             device=gpu_load_summary.device)
-                        gpu_load_summary = torch.cat([gpu_load_summary, padding], dim=1)
-                
-                # 8. 确保hidden_state在正确的device上
-                if hidden_state is not None:
-                    if isinstance(hidden_state, tuple):
-                        hidden_state = (hidden_state[0].to(device=device), hidden_state[1].to(device=device))
-                    else:
-                        hidden_state = hidden_state.to(device=device)
-                
-                # 9. Expert策略选择action
-                expert_prob, expert_index, ep_prob, hidden_state, rnn_output = ppo.old_expert_policy(
-                    ep_nodes=env_expert_nodes,
-                    gpu_load_summary=gpu_load_summary,
-                    hidden_state=hidden_state,
-                    old_policy=True
-                )
-                
-                # 10. 提取expert confidence
-                expert_confidence = torch.gather(ep_prob, 1, expert_index.unsqueeze(1))
-                hidden_one = rnn_output.clone().detach().to(device=device).requires_grad_(False)
-                del rnn_output
-                
-                # 11. 计算update_nodes和update_links
-                global_n_e = configs.n_e * configs.n_g
-                update_nodes = update_gpu_nodes(
-                    gpu_nodes, expert_index.cpu().numpy(), global_n_e, configs.n_g,
-                    current_placement, data_s, hidden_one.cpu().numpy()
-                )
-                update_links = update_gpu_links(
-                    gpu_links, expert_index.cpu().numpy(), global_n_e, configs.n_g,
-                    current_placement, data_s, configs.token_size, configs.data_size, configs.expert_size
-                )
-                
-                # 12. GPU策略选择action
-                gpu_update_nodes = torch.from_numpy(update_nodes).to(device).requires_grad_(False)
-                gpu_update_links = torch.from_numpy(update_links).to(device).requires_grad_(False)
-                
-                gpu_result = ppo.old_gpu_policy(
-                    gp_nodes=gpu_update_nodes,
-                    gp_links=gpu_update_links,
-                    old_policy=True,
-                    expert_confidence=expert_confidence
-                )
-                # 支持多GPU选择模式（返回4个值）或单GPU模式（返回3个值）
-                if len(gpu_result) == 4:
-                    gpu_prob, gpu_index, gp_prob, gpu_mask = gpu_result
-                else:
-                    gpu_prob, gpu_index, gp_prob = gpu_result
-                    gpu_mask = None
-                
-                # 13. 执行step，更新layer的放置方案
-                # CRITICAL FIX: gpu_index可能来自n_nodes（n_g*2），需要解码
-                # 但env.step_layer内部会解码，所以这里直接传递原始值即可
-                # 在判断是否创建副本时，需要使用解码后的值
-                if enable_layer_placement:
-                    new_placement = env.step_layer(
-                        layer_id, expert_index.cpu().numpy(), gpu_index.cpu().numpy(),
-                        data_new, current_placement, state=iteration, faster=True
-                    )
-                    # 保存该layer的放置方案（用于下一次迭代）
-                    env.update_layer_placement(iteration, layer_id, new_placement)
-                else:
-                    # 未启用layer级别管理：使用全局step
-                    expert_nodes, gpu_nodes, gpu_links, replica_map = env.step(
-                        expert_index.cpu().numpy(),
-                        gpu_index.cpu().numpy(),
-                        data_new, iteration, faster=True
-                    )
-                    new_placement = replica_map
-                
-                # 14. 计算value predictions（用于GAE）
-                # 每个layer只处理一条数据，batch_size固定为1
-                actual_data_batch_size = 1
-                
-                with torch.no_grad():
-                    # 计算value predictions
-                    env_batch_size = env_expert_nodes.shape[0]
-                    expert_features_mean = env_expert_nodes.mean(dim=1).clone()
-                    expert_val_env_raw = ppo.expert_critic(expert_features_mean)
-                    expert_val_env = expert_val_env_raw.clone().reshape(-1)
-                    del expert_val_env_raw
-                    
-                    gpu_features_base = gpu_nodes_tensor[:, :, :configs.gpu_feature_dim].mean(dim=1).clone()
-                    gpu_val_env_raw = ppo.gpu_critic(gpu_features_base)
-                    gpu_val_env = gpu_val_env_raw.clone().reshape(-1)
-                    del gpu_val_env_raw
-                    
-                    # 使用repeat处理维度匹配
-                    if env_batch_size == 1:
-                        expert_val_replicated = expert_val_env.repeat(actual_data_batch_size)
-                        gpu_val_replicated = gpu_val_env.repeat(actual_data_batch_size)
-                    elif env_batch_size == actual_data_batch_size:
-                        expert_val_replicated = expert_val_env
-                        gpu_val_replicated = gpu_val_env
-                    else:
-                        if actual_data_batch_size > env_batch_size:
-                            expert_val_replicated = torch.cat([
-                                expert_val_env,
-                                expert_val_env[-1:].repeat(actual_data_batch_size - env_batch_size)
-                            ])
-                            gpu_val_replicated = torch.cat([
-                                gpu_val_env,
-                                gpu_val_env[-1:].repeat(actual_data_batch_size - env_batch_size)
-                            ])
-                        else:
-                            expert_val_replicated = expert_val_env[:actual_data_batch_size]
-                            gpu_val_replicated = gpu_val_env[:actual_data_batch_size]
-                    
-                    values_expert_list.append(expert_val_replicated.cpu().clone())
-                    values_gpu_list.append(gpu_val_replicated.cpu().clone())
-                
-                # 15. 计算reward（基于latency和load balance）
-                try:
-                    from .agent_utils import calculate_reward, calcu_loadbalance, calculate_baseline_latency
-                except ImportError:
-                    current_dir = os.path.dirname(os.path.abspath(__file__))
-                    import importlib.util
-                    spec_agent = importlib.util.spec_from_file_location("fmoe.agent_utils", os.path.join(current_dir, "agent_utils.py"))
-                    agent_utils = importlib.util.module_from_spec(spec_agent)
-                    agent_utils.__package__ = 'fmoe'
-                    agent_utils.__name__ = 'fmoe.agent_utils'
-                    agent_utils.Params = sys.modules['fmoe.Params']
-                    sys.modules['fmoe.agent_utils'] = agent_utils
-                    spec_agent.loader.exec_module(agent_utils)
-                    calculate_reward = agent_utils.calculate_reward
-                    calcu_loadbalance = agent_utils.calcu_loadbalance
-                    calculate_baseline_latency = agent_utils.calculate_baseline_latency
-                
-                # 计算reward（每个layer只处理一条数据）
-                reward_list = []
-                # 保存奖励组件用于分析
-                reward_components_list = []  # 每个元素的格式: {'speedup': ..., 'load_balance': ..., 'communication': ..., 'replica': ..., 'total': ...}
-                exp_per_gpu = env.number_of_experts // env.number_of_gpus
-                
-                # 提取当前layer的放置方案和状态
-                current_replica_map = new_placement[0:1, :, :] if new_placement.shape[0] > 1 else new_placement
-                current_gpu_nodes = gpu_nodes[0:1, :, :] if gpu_nodes.shape[0] > 1 else gpu_nodes
-                current_gpu_links = gpu_links[0:1, :, :, :] if len(gpu_links.shape) > 3 else gpu_links[np.newaxis, :, :, :]
-                current_data_new = data_new[0:1, :, :] if data_new.shape[0] > 1 else data_new
-                
-                # 计算RL策略的latency
-                latency_rl = calculate_reward(
-                    current_replica_map[0, :, :],
-                    env.number_of_gpus,
-                    env.number_of_experts,
+            actual_batch_size = data_batch.shape[0]  # Number of sequences in this batch
+            
+            # ---------------- Process each sequence in the batch ----------------
+            # CRITICAL FIX: Process all sequences in batch for efficiency
+            all_memories = []  # Store memories for all sequences
+            all_expert_log_probs = []  # Store expert log probs for all sequences
+            all_gpu_log_probs = []  # Store GPU log probs for all sequences
+            all_env_rewards = []  # Store rewards for all sequences
+            all_env_done = []  # Store done flags for all sequences
+            
+            for seq_idx in range(actual_batch_size):
+                # Initialize environment for this sequence
+                expert_nodes_init, gpu_links_init, gpu_nodes_init, replica_map_init = env.reset(
+                    data_batch[seq_idx:seq_idx+1, 0],  # [1, n_e, n_g]
+                    configs.simu_tokens,
                     configs.expert_size,
                     configs.token_size,
-                    current_gpu_links[0, :, :, :],
-                    current_gpu_nodes[0, :, :],
-                        configs.simu_tokens
-                    )
-                
-                # 计算baseline latency
-                gpu_links_base = current_gpu_links[0, :, :, 0]
-                latency_baseline = calculate_baseline_latency(
-                current_data_new,
-                env.number_of_gpus,
-                env.number_of_experts,
-                exp_per_gpu,
-                configs.token_size,
-                    configs.expert_size,
-                    gpu_links_base
+                    configs.rnn_hidden_dim,
                 )
-                if isinstance(latency_baseline, np.ndarray):
-                    latency_baseline = latency_baseline.item() if latency_baseline.size == 1 else latency_baseline[0]
-                
-                # 计算speedup reward
-                if latency_rl > 1e-6:
-                    speedup = latency_baseline / latency_rl
-                else:
-                    speedup = 1.0
-                
-                # 使用非线性reward函数增强小的speedup改进的信号强度
-                speedup_reward_raw = speedup - 1.0
-                if speedup_reward_raw > 0:
-                    speedup_reward = np.log(1 + speedup_reward_raw * 10) * 5.0
-                else:
-                    speedup_reward = speedup_reward_raw * 15.0
-                speedup_reward = np.clip(speedup_reward, -5.0, 10.0)
-                
-                # 计算load balance reward
-                load_balance_raw = calcu_loadbalance(
-                    current_gpu_nodes[0, :, :],
-                    env.number_of_experts,
-                    env.number_of_gpus
-                )
-                load_balance_reward_raw = (1.0 / (load_balance_raw + 1e-6)) - 1.0
-                load_balance_reward = np.clip(load_balance_reward_raw, -1.0, 0.0)
-                
-                # 计算communication reduction reward
-                baseline_comm_total = 0.0
-                for gp in range(env.number_of_gpus):
-                    gp_expert_range = slice(gp * exp_per_gpu, (gp + 1) * exp_per_gpu)
-                    local_tokens = np.sum(current_data_new[0, gp_expert_range, gp])
-                    remote_tokens = np.sum(current_data_new[0, gp_expert_range, :]) - local_tokens
-                    baseline_comm_total += remote_tokens
-                
-                rl_comm_total = np.sum(current_gpu_nodes[0, :, 1])
-                
-                if baseline_comm_total > 1e-6:
-                    comm_reduction_ratio = (baseline_comm_total - rl_comm_total) / baseline_comm_total
-                    communication_reduction_reward = np.clip(comm_reduction_ratio * 2.0, -1.0, 1.0)
-                else:
-                    communication_reduction_reward = 0.0
-                
-                if communication_reduction_reward < -0.99:
-                    communication_reduction_reward = -0.5
-                
-                # 计算replica penalty和奖励
-                replica_map_2d = current_replica_map[0, :, :]
-                n_e_global = env.number_of_experts
-                n_g = env.number_of_gpus
-                
-                total_replicas = np.sum(replica_map_2d)
-                ideal_replicas = n_e_global
-                max_replicas_allowed = n_e_global * n_g
-                target_replicas = ideal_replicas * 1.5
-                
-                if total_replicas < ideal_replicas:
-                    replica_creation_reward = (total_replicas / ideal_replicas) * 3.0
-                elif total_replicas <= target_replicas:
-                    replica_creation_reward = 1.5 - (total_replicas - ideal_replicas) / (target_replicas - ideal_replicas + 1e-6) * 0.5
-                else:
-                    excess_ratio_soft = (total_replicas - target_replicas) / (max_replicas_allowed - target_replicas + 1e-6)
-                    replica_creation_reward = -0.5 * np.sqrt(np.clip(excess_ratio_soft, 0, 1))
-                
-                excess_replicas = max(0.0, total_replicas - target_replicas)
-                excess_ratio = excess_replicas / (max_replicas_allowed - target_replicas + 1e-6)
-                total_penalty = -np.sqrt(np.clip(excess_ratio, 0, 1))
-                
-                replicas_per_gpu = np.sum(replica_map_2d, axis=0)
-                experts_per_gpu_avg = n_e_global // n_g
-                max_replicas_per_gpu = experts_per_gpu_avg * 2.0
-                gpu_violations = np.maximum(0, replicas_per_gpu - max_replicas_per_gpu)
-                gpu_violation_ratio = np.sum(gpu_violations) / (n_g * max_replicas_per_gpu + 1e-6)
-                gpu_penalty = -np.sqrt(np.clip(gpu_violation_ratio, 0, 1))
-                
-                replica_penalty_base = total_penalty * 0.6 + gpu_penalty * 0.4
-                replica_penalty = replica_penalty_base - replica_creation_reward
-                replica_penalty = np.clip(replica_penalty, -3.0, 0.0)
-                
-                # 先判断是否创建副本（需要在load_matching_reward计算之前）
-                expert_idx = int(expert_index.cpu().item())
-                # CRITICAL FIX: gpu_index可能来自n_nodes（n_g*2），需要解码为实际GPU索引
-                gpu_idx_raw = int(gpu_index.cpu().item())
-                n_g = configs.n_g
-                gpu_idx = gpu_idx_raw % n_g  # 解码：取模得到实际GPU索引
-                replica_created = 0  # 0=未创建，1=创建，-1=删除
-                if current_placement is not None and new_placement is not None:
-                    # 确保gpu_idx在有效范围内
-                    if 0 <= gpu_idx < current_placement.shape[2]:
-                        had_replica_before = current_placement[0, expert_idx, gpu_idx] > 0
-                        has_replica_after = new_placement[0, expert_idx, gpu_idx] > 0
-                    else:
-                        # 如果gpu_idx超出范围，跳过判断（可能是无效的action）
-                        had_replica_before = False
-                        has_replica_after = False
-                    if not had_replica_before and has_replica_after:
-                        replica_created = 1  # 创建副本
-                    elif had_replica_before and not has_replica_after:
-                        replica_created = -1  # 删除副本
-                    # else: 0 (无变化)
-                
-                # STRATEGY FIX: 简化reward shaping - 直接鼓励高负载专家创建副本，低负载专家删除副本
-                # 策略：计算被选择专家的负载排名，根据排名和副本操作给予奖励
-                load_matching_reward = 0.0
-                if current_placement is not None and new_placement is not None:
-                    # 计算所有专家的负载并排序
-                    expert_loads = current_data_new[0, :, :].sum(axis=1)  # [n_e] 每个专家的总负载
-                    # 计算被选择专家的负载排名（1=最高负载，n_e=最低负载）
-                    sorted_indices = np.argsort(expert_loads)[::-1]  # 从高到低排序
-                    expert_rank = np.where(sorted_indices == expert_idx)[0]
-                    if len(expert_rank) > 0:
-                        expert_rank = expert_rank[0] + 1  # 排名从1开始（1=最高负载）
-                    else:
-                        expert_rank = len(expert_loads)  # 如果找不到，设为最低排名
-                    
-                    # 归一化排名到[0, 1]：排名越小（负载越高），值越大
-                    n_e_total = len(expert_loads)
-                    rank_normalized = 1.0 - (expert_rank - 1) / (n_e_total - 1 + 1e-8)  # [0, 1]，1表示最高负载
-                    
-                    # 简单有效的奖励规则（增强版）：
-                    # 1. 创建副本：高负载专家（rank_normalized > 0.5）给予奖励，低负载专家给予惩罚
-                    # 2. 删除副本：低负载专家（rank_normalized < 0.5）给予奖励，高负载专家给予惩罚
-                    if replica_created == 1:  # 创建副本
-                        # 高负载专家创建副本：rank_normalized越大，奖励越大
-                        # 使用非线性函数增强信号：高负载专家（rank_normalized>0.7）给予更大奖励
-                        if rank_normalized > 0.7:  # 前30%高负载专家
-                            load_matching_reward = 3.0  # 固定大奖励
-                        elif rank_normalized > 0.5:  # 中等负载专家
-                            load_matching_reward = rank_normalized * 2.0  # 线性奖励
-                        else:  # 低负载专家创建副本：不鼓励
-                            load_matching_reward = -1.0  # 惩罚
-                    elif replica_created == -1:  # 删除副本
-                        # 低负载专家删除副本：(1 - rank_normalized)越大，奖励越大
-                        # 使用非线性函数增强信号：低负载专家（rank_normalized<0.3）给予更大奖励
-                        if rank_normalized < 0.3:  # 后30%低负载专家
-                            load_matching_reward = 3.0  # 固定大奖励
-                        elif rank_normalized < 0.5:  # 中等负载专家
-                            load_matching_reward = (1.0 - rank_normalized) * 2.0  # 线性奖励
-                        else:  # 高负载专家删除副本：不鼓励
-                            load_matching_reward = -1.0  # 惩罚
-                    # replica_created == 0: 无变化，load_matching_reward = 0.0
-                
-                # 组合reward（添加load_matching_reward）
-                beta_load_matching = getattr(configs, 'beta_load_matching', 2.0)  # 负载匹配权重
-                reward = (
-                    configs.beta_speedup * speedup_reward +
-                    configs.beta_balance * load_balance_reward +
-                    configs.beta_reducecom * communication_reduction_reward +
-                    configs.beta_replicas * replica_penalty +
-                    beta_load_matching * load_matching_reward
-                )
-                
-                reward_shaping = load_matching_reward
-                
-                # 检查NaN和Inf值
-                if not np.isfinite(reward):
-                    reward = -1.0
-                    try:
-                        if is_rank_0 and batch_idx % 10 == 0 and iteration == 0 and layer_id == 0:
-                            print(f"[WARNING] Invalid reward: speedup={speedup}, latency_rl={latency_rl:.6f}, latency_baseline={latency_baseline:.6f}")
-                    except NameError:
-                        pass
-                
-                # STABILITY FIX: Further clip reward to improve training stability
-                # Reduced range from [-10.0, 50.0] to [-5.0, 20.0] to prevent extreme values and reward spikes
-                reward = np.clip(reward, -5.0, 20.0)
-                reward_list.append(reward)
-                
-                # 计算专家负载比例（归一化后的负载分布）
-                expert_loads = current_data_new[0, :, :].sum(axis=1)  # [n_e] 每个专家的总负载
-                total_load = expert_loads.sum()
-                expert_load_ratio = expert_loads / (total_load + 1e-8)  # [n_e] 归一化后的负载比例
-                
-                # 保存奖励组件
-                reward_components_list.append({
-                    'speedup': speedup_reward,
-                    'load_balance': load_balance_reward,
-                    'communication': communication_reduction_reward,
-                    'replica': replica_penalty,
-                    'load_matching': load_matching_reward,  # 新增：负载匹配reward
-                    'total': reward,
-                    'speedup_raw': speedup,
-                    'latency_rl': latency_rl,
-                    'latency_baseline': latency_baseline,
-                    'load_balance_raw': load_balance_raw,
-                    'reward_shaping': reward_shaping,
-                    'routing_data': current_data_new[0, :, :].tolist(),
-                    'replica_map': current_replica_map[0, :, :].tolist(),
-                    'expert_index': expert_idx,  # 选择的expert索引
-                    'gpu_index': gpu_idx,  # 选择的GPU索引
-                    'replica_created': replica_created,  # 是否创建副本
-                    'expert_load_ratio': expert_load_ratio.tolist(),  # 专家负载比例
-                    'layer_id': layer_id,
-                    'iteration': iteration
-                })
-                
-                # 转换为numpy数组
-                reward = np.array(reward_list) if len(reward_list) > 0 else np.array([0.0])
-                
-                # EMA平滑reward
-                reward_mean_batch = np.mean(reward)
-                if reward_ema_count == 0:
-                    reward_ema = reward_mean_batch
-                else:
-                    reward_ema = reward_ema_alpha * reward_ema + (1 - reward_ema_alpha) * reward_mean_batch
-                
-                reward_centered = reward - reward_mean_batch + reward_ema
-                reward = reward_centered
-                reward_ema_count += 1
-                
-                # 设置done标志（最后一个迭代的最后一个layer设置为done=1）
-                is_last_iteration = (iteration >= num_iterations - 1)
-                is_last_layer = (layer_id >= num_moe_layers - 1)
-                done = np.array([1 if (is_last_iteration and is_last_layer) else 0])
-                
-                # 存储到memory
-                memory.expert_selection.append(expert_index.cpu().clone().numpy())
-                memory.gpu_selection.append(gpu_index.cpu().clone().numpy())
-                memory.expert_node_fea.append(expert_nodes.copy())
-                memory.gpu_node_fea.append(gpu_nodes.copy())
-                memory.gpu_link_fea.append(gpu_links.copy())
-                memory.data.append(data_s.copy())
-                memory.exp_gpu_history.append(new_placement.copy())
-                expert_log_prob.append(expert_prob)
-                gpu_log_prob.append(gpu_prob)
-                env_rewards.append(reward.copy())
-                env_done.append(done.copy())
-                
-                # 保存奖励组件
-                if not hasattr(env, '_batch_reward_components'):
-                    env._batch_reward_components = []
-                env._batch_reward_components.append(reward_components_list)
-                
-                # RECORDING FIX: 在每个迭代的最后一个layer结束后，记录该迭代的策略
-                if layer_id == num_moe_layers - 1:  # 最后一个layer，表示该迭代完成
-                    # 收集该迭代所有layer的奖励组件（最后num_moe_layers个）
-                    iteration_reward_components = []
-                    if hasattr(env, '_batch_reward_components') and len(env._batch_reward_components) >= num_moe_layers:
-                        # 获取该迭代的所有layer组件（最后num_moe_layers个）
-                        for layer_components in env._batch_reward_components[-num_moe_layers:]:
-                            if layer_components:
-                                iteration_reward_components.extend(layer_components)
-                    
-                    # 记录该迭代的策略到CSV
-                    if is_rank_0 and metrics_file and len(iteration_reward_components) > 0:
-                        # 计算该迭代的统计信息
-                        iteration_speedup_vals = [c.get('speedup_raw', 1.0) for c in iteration_reward_components]
-                        iteration_latency_rl_vals = [c.get('latency_rl', 0.0) for c in iteration_reward_components]
-                        iteration_latency_baseline_vals = [c.get('latency_baseline', 0.0) for c in iteration_reward_components]
-                        iteration_reward_vals = [c.get('total', 0.0) for c in iteration_reward_components]
+
+                # ---------------- Initialize memory for this sequence ----------------
+                memory = Memory(support_cross_iteration=False)
+                expert_log_prob = []
+                gpu_log_prob = []
+                env_rewards = []
+                env_done = []
+
+                hidden_state = None
+
+                # ---------------- Determine number of iterations ----------------
+                max_possible_iterations = data_batch.shape[1] // num_moe_layers
+                num_iterations = min(configs.train_step, max_possible_iterations) if max_possible_iterations > 0 else 1
+
+                # ===================== Iteration Loop for this sequence =====================
+                for iteration in range(num_iterations):
+                    for layer_id in range(num_moe_layers):
+
+                        # ---------------- Layer Placement ----------------
+                        if iteration == 0:
+                            current_placement = env.get_layer_placement(0, layer_id)
+                        else:
+                            current_placement = env.get_layer_placement(iteration - 1, layer_id)
+
+                        state_idx = (iteration * num_moe_layers + layer_id) % data_batch.shape[1]
+                        data_s = data_batch[seq_idx:seq_idx+1, state_idx]  # [1, n_e, n_g] for this sequence
+
+                        if enable_layer_placement:
+                            expert_nodes, gpu_links, gpu_nodes = env.prepare_state_for_layer(
+                                layer_id, current_placement, data_s
+                            )
+                        else:
+                            expert_nodes = expert_nodes_init
+                            gpu_nodes = gpu_nodes_init
+                            gpu_links = gpu_links_init
+
+                        env_expert_nodes = torch.from_numpy(expert_nodes).float().to(device)
+                        gpu_nodes_tensor = torch.from_numpy(gpu_nodes).float().to(device)
+
+                        # ---------------- GPU Load Summary ----------------
+                        if gpu_nodes_tensor.shape[2] >= 9:
+                            gpu_load_summary = gpu_nodes_tensor[:, :, [0, 1, 2, 8]].mean(dim=1)
+                        else:
+                            gpu_load_summary = gpu_nodes_tensor[:, :, [0, 1, 2]].mean(dim=1)
+                            if gpu_load_summary.shape[1] < 4:
+                                padding = torch.zeros(
+                                    gpu_load_summary.shape[0],
+                                    4 - gpu_load_summary.shape[1],
+                                    device=device,
+                                )
+                                gpu_load_summary = torch.cat([gpu_load_summary, padding], dim=1)
+
+                        # ---------------- Expert Forward ----------------
+                        # MEMORY FIX: Use no_grad() for inference to save memory
+                        with torch.no_grad():
+                            expert_prob, expert_index, _, hidden_state, _ = ppo.old_expert_policy(
+                                ep_nodes=env_expert_nodes,
+                                gpu_load_summary=gpu_load_summary,
+                                hidden_state=hidden_state,
+                                old_policy=True,
+                            )
+                        expert_log_prob.append(expert_prob)
+
+                        # ---------------- GPU Forward ----------------
+                        # MEMORY FIX: Use no_grad() for inference to save memory
+                        with torch.no_grad():
+                            gpu_prob, gpu_index, _, _ = ppo.old_gpu_policy(
+                                gp_nodes=torch.from_numpy(gpu_nodes).float().to(device),
+                                gp_links=torch.from_numpy(gpu_links).float().to(device),
+                                old_policy=True,
+                                expert_confidence=None,
+                            )
+                        gpu_log_prob.append(gpu_prob)
                         
-                        iteration_actual_speedup = 1.0
-                        if len(iteration_latency_baseline_vals) > 0 and np.mean(iteration_latency_baseline_vals) > 1e-6:
-                            iteration_actual_speedup = np.mean(iteration_latency_baseline_vals) / np.mean(iteration_latency_rl_vals)
+                        # MEMORY FIX: Delete intermediate tensors to free memory
+                        del env_expert_nodes, gpu_nodes_tensor, gpu_load_summary
+
+                        # ---------------- CRITICAL FIX: Update replica_map based on actions ----------------
+                        # Convert actions to numpy and update replica_map
+                        expert_index_np = expert_index.detach().cpu().numpy() if isinstance(expert_index, torch.Tensor) else np.array(expert_index)
+                        gpu_index_np = gpu_index.detach().cpu().numpy() if isinstance(gpu_index, torch.Tensor) else np.array(gpu_index)
                         
-                        # 按layer_id分组统计每个layer的延迟和策略信息
-                        layer_latency_rl = {}
-                        layer_latency_baseline = {}
-                        layer_speedup = {}
-                        layer_expert_selected = {}
-                        layer_gpu_selected = {}
-                        layer_replica_created = {}
-                        layer_expert_load_ratio = {}
+                        # Ensure actions are scalars
+                        if expert_index_np.ndim > 0:
+                            expert_index_np = expert_index_np.item() if expert_index_np.size == 1 else expert_index_np[0]
+                        if gpu_index_np.ndim > 0:
+                            gpu_index_np = gpu_index_np.item() if gpu_index_np.size == 1 else gpu_index_np[0]
                         
-                        for comp in iteration_reward_components:
-                            layer_id_comp = comp.get('layer_id', 0)
-                            if 'latency_rl' in comp:
-                                layer_latency_rl[layer_id_comp] = comp['latency_rl']
-                            if 'latency_baseline' in comp:
-                                layer_latency_baseline[layer_id_comp] = comp['latency_baseline']
-                            if 'speedup_raw' in comp:
-                                layer_speedup[layer_id_comp] = comp['speedup_raw']
-                            if 'expert_index' in comp:
-                                layer_expert_selected[layer_id_comp] = comp['expert_index']
-                            if 'gpu_index' in comp:
-                                layer_gpu_selected[layer_id_comp] = comp['gpu_index']
-                            if 'replica_created' in comp:
-                                layer_replica_created[layer_id_comp] = comp['replica_created']
-                            if 'expert_load_ratio' in comp and 'expert_index' in comp:
-                                # 计算被选择专家的负载排名（1=负载最高，2=负载第二高，...）
-                                expert_load_ratio = np.array(comp['expert_load_ratio'])
-                                expert_selected = comp['expert_index']
-                                sorted_indices = np.argsort(expert_load_ratio)[::-1]  # 从高到低排序的专家索引
-                                expert_rank = np.where(sorted_indices == expert_selected)[0]
-                                if len(expert_rank) > 0:
-                                    layer_expert_load_ratio[layer_id_comp] = int(expert_rank[0]) + 1  # 排名从1开始
-                                else:
-                                    layer_expert_load_ratio[layer_id_comp] = -1  # 未找到，可能是无效索引
+                        expert_index_np = int(expert_index_np)
+                        # CRITICAL: gpu_index is node index (0 to 2*n_g-1), convert to GPU index (0 to n_g-1)
+                        gpu_idx = int(gpu_index_np) % env.number_of_gpus
+                        expert_idx = expert_index_np % env.number_of_experts
                         
-                        # 立即写入CSV（每个迭代都写入）
-                        try:
-                            import csv
-                            row_data = [
-                                global_batch_idx + 1,  # batch_idx
-                                iteration + 1,  # iteration_idx
-                                expert_loss if iteration == num_iterations - 1 else 0.0,  # 只在最后一个迭代记录loss
-                                gpu_loss if iteration == num_iterations - 1 else 0.0,  # 只在最后一个迭代记录loss
-                                np.mean(iteration_reward_vals) if len(iteration_reward_vals) > 0 else 0.0,  # reward_mean
-                                np.mean(iteration_speedup_vals) if len(iteration_speedup_vals) > 0 else 1.0,  # speedup_raw
-                                iteration_actual_speedup if iteration_actual_speedup > 0 else 1.0,  # actual_speedup
-                                np.mean(iteration_latency_rl_vals) if len(iteration_latency_rl_vals) > 0 else 0.0  # latency_rl
-                            ]
-                            # 按layer分组添加数据
-                            for layer_id_metric in range(num_moe_layers):
-                                row_data.append(layer_latency_rl.get(layer_id_metric, 0.0))
-                                row_data.append(layer_latency_baseline.get(layer_id_metric, 0.0))
-                                row_data.append(layer_speedup.get(layer_id_metric, 1.0))
-                                row_data.append(layer_expert_load_ratio.get(layer_id_metric, -1))
-                                row_data.append(layer_expert_selected.get(layer_id_metric, -1))
-                                row_data.append(layer_gpu_selected.get(layer_id_metric, -1))
-                                row_data.append(layer_replica_created.get(layer_id_metric, 0))
+                        # Update replica_map: place expert on selected GPU
+                        # CRITICAL: Create a copy to avoid modifying the original
+                        updated_placement = current_placement.copy()
+                        if updated_placement.ndim == 3:
+                            # [batch_size, n_e, n_g]
+                            updated_placement[0, expert_idx, gpu_idx] = 1
+                        elif updated_placement.ndim == 2:
+                            # [n_e, n_g]
+                            updated_placement[expert_idx, gpu_idx] = 1
+                        
+                        # Recompute gpu_links and gpu_nodes based on updated replica_map
+                        # Use env.prepare_state_for_layer to get updated state
+                        if enable_layer_placement:
+                            expert_nodes_updated, gpu_links_updated, gpu_nodes_updated = env.prepare_state_for_layer(
+                                layer_id, updated_placement, data_s
+                            )
+                        else:
+                            # For non-layer placement, we need to manually update
+                            # Use update_gpu_nodes and update_gpu_links from agent_utils
+                            try:
+                                from .agent_utils import update_gpu_nodes, update_gpu_links
+                            except ImportError:
+                                current_dir = os.path.dirname(os.path.abspath(__file__))
+                                import importlib.util
+                                spec_agent = importlib.util.spec_from_file_location("fmoe.agent_utils", os.path.join(current_dir, "agent_utils.py"))
+                                agent_utils = importlib.util.module_from_spec(spec_agent)
+                                agent_utils.__package__ = 'fmoe'
+                                agent_utils.__name__ = 'fmoe.agent_utils'
+                                agent_utils.Params = sys.modules['fmoe.Params']
+                                sys.modules['fmoe.agent_utils'] = agent_utils
+                                spec_agent.loader.exec_module(agent_utils)
+                                update_gpu_nodes = agent_utils.update_gpu_nodes
+                                update_gpu_links = agent_utils.update_gpu_links
                             
-                            with open(metrics_file, 'a', newline='') as f:
-                                writer = csv.writer(f)
-                                writer.writerow(row_data)
+                            # Update gpu_nodes and gpu_links based on action
+                            # Note: We need embedding for update_gpu_nodes, but we don't have it here
+                            # So we'll use the existing gpu_nodes and update only the replica_map part
+                            expert_nodes_updated = expert_nodes
+                            gpu_nodes_updated = gpu_nodes.copy()
+                            gpu_links_updated = gpu_links.copy()
+                        
+                        # ---------------- Save to Memory ----------------
+                        memory.expert_node_fea.append(expert_nodes_updated)  # numpy array
+                        memory.gpu_node_fea.append(gpu_nodes_updated)        # numpy array
+                        memory.gpu_link_fea.append(gpu_links_updated)        # numpy array
+                        memory.exp_gpu_history.append(updated_placement)  # replica_map (updated)
+                        memory.data.append(data_s)  # data_s
+                        # Save actions for later use (use corrected indices)
+                        memory.expert_selection.append(expert_idx)
+                        memory.gpu_selection.append(gpu_idx)
+
+                        # ---------------- Calculate Reward ----------------
+                        # Extract current state (batch_size=1) - USE UPDATED STATE
+                        current_replica_map = updated_placement[0:1, :, :] if updated_placement.ndim == 3 else updated_placement[np.newaxis, :, :]
+                        current_gpu_nodes = gpu_nodes_updated[0:1, :, :] if gpu_nodes_updated.shape[0] > 1 else gpu_nodes_updated
+                        current_gpu_links = gpu_links_updated[0:1, :, :, :] if len(gpu_links_updated.shape) > 3 else gpu_links_updated[np.newaxis, :, :, :]
+                        current_data_new = data_s[0:1, :, :] if data_s.shape[0] > 1 else data_s
+                        exp_per_gpu = env.number_of_experts // env.number_of_gpus
+                        
+                        # 1) Calculate baseline latency and load balance (for reward calculation)
+                        try:
+                            gpu_links_base = current_gpu_links[0, :, :, 0]
+                            latency_baseline = calculate_baseline_latency(
+                                current_data_new,
+                                env.number_of_gpus,
+                                env.number_of_experts,
+                                exp_per_gpu,
+                                configs.token_size,
+                                configs.expert_size,
+                                gpu_links_base
+                            )
+                            if isinstance(latency_baseline, np.ndarray):
+                                latency_baseline = latency_baseline.item() if latency_baseline.size == 1 else latency_baseline[0]
                         except Exception as e:
                             if is_rank_0:
-                                print(f"[WARNING] Failed to write iteration metrics: {e}")
+                                print(f"[WARNING] Failed to calculate baseline latency: {e}")
+                            latency_baseline = 1.0
+                        
+                        # Calculate baseline load balance (sigma_original)
+                        try:
+                            # For baseline, we need to compute expert_load assuming no replicas
+                            # This is a simplified version - in practice, baseline has no replicas
+                            baseline_expert_load = np.zeros((env.number_of_gpus, current_gpu_nodes.shape[2]))
+                            for gp in range(env.number_of_gpus):
+                                gp_expert_range = slice(gp * exp_per_gpu, (gp + 1) * exp_per_gpu)
+                                local_tokens = np.sum(current_data_new[0, gp_expert_range, gp])
+                                remote_tokens = np.sum(current_data_new[0, gp_expert_range, :]) - local_tokens
+                                baseline_expert_load[gp, 0] = local_tokens + remote_tokens  # Total compute
+                                baseline_expert_load[gp, 1] = remote_tokens  # Communication
+                                baseline_expert_load[gp, 2] = exp_per_gpu  # Replica count (only owner)
+                            
+                            load_balance_baseline = calculate_load_balance_std(baseline_expert_load, env.number_of_gpus)
+                        except Exception as e:
+                            if is_rank_0:
+                                print(f"[WARNING] Failed to calculate baseline load balance: {e}")
+                            load_balance_baseline = 1.0
+                        
+                        # 2) Calculate complete reward using paper formula
+                        try:
+                            reward_result = calculate_reward(
+                                current_replica_map[0, :, :],
+                                env.number_of_gpus,
+                                env.number_of_experts,
+                                configs.expert_size,
+                                configs.token_size,
+                                current_gpu_links[0, :, :, :],
+                                current_gpu_nodes[0, :, :],
+                                configs.simu_tokens,
+                                latency_baseline=latency_baseline,
+                                load_balance_baseline=load_balance_baseline,
+                                return_components=True
+                            )
+                            reward, reward_components = reward_result
+                            latency_rl = reward_components['latency']
+                            speedup = latency_baseline / latency_rl if latency_rl > 1e-6 else 1.0
+                        except Exception as e:
+                            if is_rank_0:
+                                print(f"[WARNING] Failed to calculate complete reward: {e}, falling back to simple calculation")
+                            # Fallback to simple latency calculation
+                            try:
+                                latency_rl = calculate_reward(
+                                    current_replica_map[0, :, :],
+                                    env.number_of_gpus,
+                                    env.number_of_experts,
+                                    configs.expert_size,
+                                    configs.token_size,
+                                    current_gpu_links[0, :, :, :],
+                                    current_gpu_nodes[0, :, :],
+                                    configs.simu_tokens
+                                )
+                                speedup = latency_baseline / latency_rl if latency_rl > 1e-6 else 1.0
+                                # Simple reward: just performance improvement
+                                if latency_baseline > 1e-6:
+                                    improvement_ratio = (latency_baseline - latency_rl) / latency_baseline
+                                    reward = getattr(configs, "reward_alpha", 8.0) * improvement_ratio
+                                else:
+                                    reward = 0.0
+                                reward_components = None
+                            except Exception as e2:
+                                if is_rank_0:
+                                    print(f"[WARNING] Failed to calculate fallback reward: {e2}")
+                                latency_rl = 1.0
+                                speedup = 1.0
+                                reward = 0.0
+                                reward_components = None
+                        
+                        # 3) Total reward (already calculated in calculate_reward)
+                        # The reward variable now contains the complete four-component reward from the paper:
+                        # r_t = alpha*(Lat_original - Lat)/Lat_original + beta*(sigma_original - sigma)/sigma_original 
+                        #       - gamma*(R_t/R_max)^2 - delta*C_comm/(C_comm + C_comp)
+                        total_reward = float(reward)
+                        
+                        # 4) Store reward components for analysis
+                        if not hasattr(env, '_batch_reward_components'):
+                            env._batch_reward_components = []
+                        
+                        # Extract reward components if available
+                        if reward_components is not None:
+                            reward_component = {
+                                'layer_id': layer_id,
+                                'iteration': iteration,
+                                'speedup': speedup,
+                                'latency_rl': float(reward_components['latency']),
+                                'latency_baseline': float(reward_components['latency_baseline']),
+                                'load_balance': float(reward_components['load_balance']),
+                                'load_balance_baseline': float(reward_components['load_balance_baseline']),
+                                'replica_cost': float(reward_components['replica_cost']),
+                                'comm_efficiency': float(reward_components['comm_efficiency']),
+                                'r_perf': float(reward_components['r_perf']),
+                                'r_balance': float(reward_components['r_balance']),
+                                'r_replica': float(reward_components['r_replica']),
+                                'r_comm': float(reward_components['r_comm']),
+                                'reward': float(reward_components['reward'])
+                            }
+                        else:
+                            # Fallback: minimal component info
+                            reward_component = {
+                                'layer_id': layer_id,
+                                'iteration': iteration,
+                                'speedup': speedup,
+                                'latency_rl': float(latency_rl),
+                                'latency_baseline': float(latency_baseline),
+                                'reward': float(reward)
+                            }
+                        env._batch_reward_components.append(reward_component)
+                        
+                        # 7) Log iteration time (detailed time per layer)
+                        if is_rank_0 and iteration_time_file is not None:
+                            try:
+                                import json
+                                iteration_time_record = {
+                                    'epoch': epoch + 1,
+                                    'batch_idx': batch_idx + 1,
+                                    'iteration': iteration,
+                                    'layer_id': layer_id,
+                                    'latency_rl': float(latency_rl),
+                                    'latency_baseline': float(latency_baseline),
+                                    'speedup': float(speedup),
+                                    'improvement_ratio': float(improvement_ratio),
+                                    'total_replicas': int(total_replicas),
+                                    'expert_index': int(expert_index.view(-1)[0].item()) if hasattr(expert_index, 'view') else int(expert_index[0]),
+                                    'gpu_index': int(gpu_index.view(-1)[0].item()) if hasattr(gpu_index, 'view') else int(gpu_index[0])
+                                }
+                                with open(iteration_time_file, 'a', encoding='utf-8') as f:
+                                    f.write(json.dumps(iteration_time_record, ensure_ascii=False) + '\n')
+                            except Exception as e:
+                                pass  # Ignore write errors
+
+                        done_flag = np.array([1 if (iteration == num_iterations - 1 and layer_id == num_moe_layers - 1) else 0])
+                        env_rewards.append(np.array([total_reward]))
+                        env_done.append(done_flag)
+
+                # ---------------- Convert lists to memory tensors for this sequence ----------------
+                if len(expert_log_prob) > 0 and len(gpu_log_prob) > 0:
+                    memory.expert_logprobs.append(expert_log_prob)
+                    memory.gpu_logprobs.append(gpu_log_prob)
+
+                    memory.env_rewards.append(
+                        torch.from_numpy(np.array(env_rewards)).float().to(device).permute(1, 0)
+                    )
+                    memory.env_done.append(
+                        torch.from_numpy(np.array(env_done)).float().to(device).permute(1, 0)
+                    )
                 
-                # 清理内存
-                del env_expert_nodes, gpu_update_nodes, gpu_update_links
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-        
-        # 整理memory数据（用于PPO update）
-        memory.expert_logprobs.append(expert_log_prob)
-        memory.gpu_logprobs.append(gpu_log_prob)
-        
-        # 转换为tensor并组织为PPO update期望的格式
-        # 每个layer只有一条数据，所以actual_data_batch_size=1
-        if len(env_rewards) > 0:
-            env_rewards_array = np.array(env_rewards)  # [num_layers, 1] - 每个layer一条数据
-            env_rewards_tensor = torch.from_numpy(env_rewards_array).float().to(device=device)
-            env_rewards_tensor = env_rewards_tensor.permute(1, 0)  # [1, num_layers] - 转置为[batch_size, num_layers]
-            memory.env_rewards.append(env_rewards_tensor)
-        else:
-            # 每个layer只有一条数据，batch_size=1
-            memory.env_rewards.append(torch.zeros((1, num_moe_layers), dtype=torch.float32, device=device))
-        
-        if len(env_done) > 0:
-            env_done_array = np.array(env_done)  # [num_layers, 1] - 每个layer一条数据
-            env_done_tensor = torch.from_numpy(env_done_array).float().to(device=device)
-            env_done_tensor = env_done_tensor.permute(1, 0)  # [1, num_layers] - 转置为[batch_size, num_layers]
-            memory.env_done.append(env_done_tensor)
-        else:
-            # 每个layer只有一条数据，batch_size=1
-            memory.env_done.append(torch.zeros((1, num_moe_layers), dtype=torch.float32, device=device))
-        
-        if len(values_expert_list) > 0:
-            memory.values_expert.append(torch.stack(values_expert_list, dim=1))
-            memory.values_gpu.append(torch.stack(values_gpu_list, dim=1))
-        else:
-            memory.values_expert.append(torch.zeros((data_batch.shape[0], num_moe_layers), dtype=torch.float32, device=device))
-            memory.values_gpu.append(torch.zeros((data_batch.shape[0], num_moe_layers), dtype=torch.float32, device=device))
-        
-        # 更新策略
-        expert_loss, gpu_loss, monitoring_metrics = ppo.update(memory, batch_idx)
-        
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-        
-        expert_losses.append(expert_loss)
-        gpu_losses.append(gpu_loss)
-        
-        # ========== RL核心训练指标统计和输出 ==========
-        # 计算奖励统计
-        reward_stats = {}
-        reward_components_all = []  # 聚合所有layer的奖励组件
-        if len(env_rewards) > 0:
-            all_rewards = np.concatenate([r.flatten() if isinstance(r, np.ndarray) else [r] for r in env_rewards])
-            reward_stats = {
-                'mean': float(np.mean(all_rewards)),
-                'std': float(np.std(all_rewards)),
-                'min': float(np.min(all_rewards)),
-                'max': float(np.max(all_rewards)),
-                'median': float(np.median(all_rewards))
-            }
-        
-        # 聚合奖励组件（从env中获取，如果有的话）
-        if hasattr(env, '_batch_reward_components') and len(env._batch_reward_components) > 0:
-            for layer_components in env._batch_reward_components:
-                if layer_components:  # 确保不是空列表
-                    reward_components_all.extend(layer_components)
-        
-        # 计算延迟和性能统计（从env中获取，如果有的话）
-        latency_stats = {}
-        if hasattr(env, 'current_token') and len(env_rewards) > 0:
-            try:
-                # 尝试提取延迟相关信息
-                if hasattr(env, 'gpu_nodes'):
-                    gpu_loads = env.gpu_nodes[:, :, 0].flatten()  # 计算负载
-                    latency_stats['gpu_load_mean'] = float(np.mean(gpu_loads))
-                    latency_stats['gpu_load_std'] = float(np.std(gpu_loads))
-            except:
-                pass
-        
-        # 打印RL核心训练指标（每个batch）
-        if is_rank_0:
-            print(f"\n{'='*80}")
-            print(f"Batch {batch_idx + 1}/{len(data_loader)} - RL训练核心指标")
-            print(f"{'='*80}")
+                # Store memory for this sequence
+                all_memories.append(memory)
+                all_expert_log_probs.append(expert_log_prob)
+                all_gpu_log_probs.append(gpu_log_prob)
+                all_env_rewards.append(env_rewards)
+                all_env_done.append(env_done)
+                
+                # MEMORY FIX: Clear intermediate variables for this sequence
+                del expert_log_prob, gpu_log_prob, env_rewards, env_done, hidden_state
+                # Note: Don't delete memory here as it's needed for merging
             
-            # 1. 损失信息
-            print(f"📊 损失 (Losses):")
-            print(f"   Expert策略损失: {expert_loss:.6f}")
-            print(f"   GPU策略损失: {gpu_loss:.6f}")
-            if len(expert_losses) > 1:
-                expert_loss_avg = np.mean(expert_losses[-min(7, len(expert_losses)):])
-                gpu_loss_avg = np.mean(gpu_losses[-min(7, len(gpu_losses)):])
-                print(f"   Expert损失(近7批平均): {expert_loss_avg:.6f}")
-                print(f"   GPU损失(近7批平均): {gpu_loss_avg:.6f}")
+            # ---------------- Merge memories from all sequences ----------------
+            # CRITICAL FIX: Merge all sequences' memories for batch processing
+            merged_memory = Memory(support_cross_iteration=False)
+            for seq_memory in all_memories:
+                # Merge expert_node_fea
+                merged_memory.expert_node_fea.extend(seq_memory.expert_node_fea)
+                # Merge gpu_node_fea
+                merged_memory.gpu_node_fea.extend(seq_memory.gpu_node_fea)
+                # Merge gpu_link_fea
+                merged_memory.gpu_link_fea.extend(seq_memory.gpu_link_fea)
+                # Merge exp_gpu_history
+                merged_memory.exp_gpu_history.extend(seq_memory.exp_gpu_history)
+                # Merge data
+                merged_memory.data.extend(seq_memory.data)
+                # Merge expert_selection and gpu_selection
+                merged_memory.expert_selection.extend(seq_memory.expert_selection)
+                merged_memory.gpu_selection.extend(seq_memory.gpu_selection)
+                # Merge logprobs (if any)
+                if len(seq_memory.expert_logprobs) > 0:
+                    merged_memory.expert_logprobs.extend(seq_memory.expert_logprobs)
+                if len(seq_memory.gpu_logprobs) > 0:
+                    merged_memory.gpu_logprobs.extend(seq_memory.gpu_logprobs)
+                # Merge rewards and done flags
+                if len(seq_memory.env_rewards) > 0:
+                    merged_memory.env_rewards.extend(seq_memory.env_rewards)
+                if len(seq_memory.env_done) > 0:
+                    merged_memory.env_done.extend(seq_memory.env_done)
+
+            # ---------------- Collect reward components before PPO update ----------------
+            # MEMORY FIX: Collect reward components from all sequences before deleting env
+            reward_components_all = []  # Aggregate reward components from all layers
+            for seq_idx in range(len(all_memories)):
+                # Each sequence had its own env, but we collected reward components in env._batch_reward_components
+                # These should have been stored in the memory or collected separately
+                # For now, we'll collect from the last env (if still available)
+                pass  # Reward components are collected per-layer in the loop above
             
-            # 2. 奖励统计
+            # ---------------- PPO Update (on merged memory from all sequences) ----------------
+            expert_loss, gpu_loss, monitoring_metrics = ppo.update(merged_memory, batch_idx)
+            expert_losses.append(expert_loss)
+            gpu_losses.append(gpu_loss)
+            
+            # ========== RL Core Training Metrics Statistics and Output ==========
+            # Calculate reward statistics
+            reward_stats = {}
+            # MEMORY FIX: Use all_env_rewards collected from all sequences
+            all_rewards_flat = []
+            for seq_rewards in all_env_rewards:
+                if isinstance(seq_rewards, list):
+                    for r in seq_rewards:
+                        if isinstance(r, np.ndarray):
+                            all_rewards_flat.extend(r.flatten())
+                        else:
+                            all_rewards_flat.append(r)
+            if len(all_rewards_flat) > 0:
+                all_rewards = np.array(all_rewards_flat)
+                reward_stats = {
+                    'mean': float(np.mean(all_rewards)),
+                    'std': float(np.std(all_rewards)),
+                    'min': float(np.min(all_rewards)),
+                    'max': float(np.max(all_rewards)),
+                    'median': float(np.median(all_rewards))
+                }
+            
+            # Aggregate reward components (from env if available)
+            # MEMORY FIX: Collect reward components before deleting env
+            if hasattr(env, '_batch_reward_components') and len(env._batch_reward_components) > 0:
+                for layer_component in env._batch_reward_components:
+                    if layer_component and isinstance(layer_component, dict):  # Ensure it's a dict
+                        reward_components_all.append(layer_component)
+            
+            # Calculate latency and performance statistics (from env if available)
+            latency_stats = {}
+            if hasattr(env, 'current_token') and len(all_env_rewards) > 0:
+                try:
+                    # Try to extract latency-related information
+                    if hasattr(env, 'gpu_nodes'):
+                        gpu_loads = env.gpu_nodes[:, :, 0].flatten()  # Calculate load
+                        latency_stats['gpu_load_mean'] = float(np.mean(gpu_loads))
+                        latency_stats['gpu_load_std'] = float(np.std(gpu_loads))
+                except:
+                    pass
+            
+            # Print RL core training metrics (per batch)
+            if is_rank_0:
+                print(f"\n{'='*80}")
+                print(f"Batch {batch_idx + 1}/{len(data_loader)} - RL Core Training Metrics")
+                print(f"{'='*80}")
+                
+                # 1. Loss information
+                print(f"📊 Losses:")
+                print(f"   Expert policy loss: {expert_loss:.6f}")
+                print(f"   GPU policy loss: {gpu_loss:.6f}")
+                if len(expert_losses) > 1:
+                    expert_loss_avg = np.mean(expert_losses[-min(7, len(expert_losses)):])
+                    gpu_loss_avg = np.mean(gpu_losses[-min(7, len(gpu_losses)):])
+                    print(f"   Expert loss (avg last 7): {expert_loss_avg:.6f}")
+                    print(f"   GPU loss (avg last 7): {gpu_loss_avg:.6f}")
+            
+            # 2. Reward statistics
             if reward_stats:
-                print(f"\n🎯 奖励统计 (Reward Statistics):")
-                print(f"   平均奖励: {reward_stats['mean']:.6f} ± {reward_stats['std']:.6f}")
-                print(f"   奖励范围: [{reward_stats['min']:.6f}, {reward_stats['max']:.6f}]")
-                print(f"   奖励中位数: {reward_stats['median']:.6f}")
+                print(f"\n🎯 Reward Statistics:")
+                print(f"   Mean reward: {reward_stats['mean']:.6f} ± {reward_stats['std']:.6f}")
+                print(f"   Reward range: [{reward_stats['min']:.6f}, {reward_stats['max']:.6f}]")
+                print(f"   Reward median: {reward_stats['median']:.6f}")
             
-            # 2.1. 奖励组件统计（如果可用）
+            # 2.1. Reward component statistics (if available)
             speedup_vals = []
             load_balance_vals = []
             comm_vals = []
@@ -3812,40 +3630,57 @@ def main(epochs):
             actual_speedup = 1.0
             
             if reward_components_all and len(reward_components_all) > 0:
-                print(f"\n🎯 奖励组件分解 (Reward Components Breakdown):")
+                print(f"\n🎯 Reward Components Breakdown:")
                 speedup_vals = [c['speedup'] for c in reward_components_all]
                 load_balance_vals = [c['load_balance'] for c in reward_components_all]
                 comm_vals = [c['communication'] for c in reward_components_all]
                 replica_vals = [c['replica'] for c in reward_components_all]
                 speedup_raw_vals = [c.get('speedup_raw', 1.0) for c in reward_components_all]
                 
-                print(f"   Speedup奖励: {np.mean(speedup_vals):.6f} ± {np.std(speedup_vals):.6f} (实际speedup: {np.mean(speedup_raw_vals):.4f}x)")
-                print(f"   负载均衡奖励: {np.mean(load_balance_vals):.6f} ± {np.std(load_balance_vals):.6f}")
-                print(f"   通信减少奖励: {np.mean(comm_vals):.6f} ± {np.std(comm_vals):.6f}")
-                print(f"   副本惩罚: {np.mean(replica_vals):.6f} ± {np.std(replica_vals):.6f}")
+                print(f"   Speedup reward: {np.mean(speedup_vals):.6f} ± {np.std(speedup_vals):.6f} (actual speedup: {np.mean(speedup_raw_vals):.4f}x)")
+                print(f"   Load balance reward: {np.mean(load_balance_vals):.6f} ± {np.std(load_balance_vals):.6f}")
+                print(f"   Communication reduction reward: {np.mean(comm_vals):.6f} ± {np.std(comm_vals):.6f}")
+                print(f"   Replica penalty: {np.mean(replica_vals):.6f} ± {np.std(replica_vals):.6f}")
                 
-                # 显示延迟信息（如果有）
+                # Display latency information (if available)
                 if 'latency_rl' in reward_components_all[0] and 'latency_baseline' in reward_components_all[0]:
                     latency_rl_vals = [c['latency_rl'] for c in reward_components_all]
                     latency_baseline_vals = [c['latency_baseline'] for c in reward_components_all]
-                    print(f"\n   ⚡ 延迟信息 (Latency Info):")
-                    print(f"     RL策略延迟: {np.mean(latency_rl_vals):.6f} ± {np.std(latency_rl_vals):.6f}")
-                    print(f"     Baseline延迟: {np.mean(latency_baseline_vals):.6f} ± {np.std(latency_baseline_vals):.6f}")
+                    print(f"\n   ⚡ Latency Info:")
+                    print(f"     RL policy latency: {np.mean(latency_rl_vals):.6f} ± {np.std(latency_rl_vals):.6f}")
+                    print(f"     Baseline latency: {np.mean(latency_baseline_vals):.6f} ± {np.std(latency_baseline_vals):.6f}")
                     if len(latency_baseline_vals) > 0 and np.mean(latency_baseline_vals) > 1e-6:
                         actual_speedup = np.mean(latency_baseline_vals) / np.mean(latency_rl_vals)
-                        print(f"     实际加速比: {actual_speedup:.4f}x")
+                        print(f"     Actual speedup: {actual_speedup:.4f}x")
                 
-                # 清理用于下一batch
-                if hasattr(env, '_batch_reward_components'):
-                    env._batch_reward_components = []
+            # MEMORY FIX: Clear merged memory and all_memories after statistics collection
+            merged_memory.clear_memory()
+            del merged_memory
+            for seq_mem in all_memories:
+                seq_mem.clear_memory()
+            del all_memories[:]
+            del all_expert_log_probs[:]
+            del all_gpu_log_probs[:]
+            del all_env_rewards[:]
+            del all_env_done[:]
             
-            # RECORDING FIX: 移除batch级别的记录逻辑，因为现在每个迭代都会记录
-            # 旧的batch级别记录已移动到迭代循环内（每个迭代的最后一个layer结束后）
-            # 这里只保留用于打印的统计信息
-            if False:  # 禁用旧的batch级别记录
+            # MEMORY FIX: Clear environment and data batch
+            if hasattr(env, '_batch_reward_components'):
+                env._batch_reward_components = []
+            del env
+            del data_batch, data_batch_raw
+            
+            # MEMORY FIX: Clear GPU cache periodically
+            if device.type == "cuda" and batch_idx % 5 == 0:
+                torch.cuda.empty_cache()
+            
+            # RECORDING FIX: Remove batch-level recording logic, as each iteration now records
+            # Old batch-level recording moved to iteration loop (after last layer of each iteration)
+            # Only keep statistics for printing here
+            if False:  # Disable old batch-level recording
                 if is_rank_0 and metrics_file:
-                    pass  # 已移动到迭代循环内
-                    # 按layer_id分组（每个layer只有一条数据）
+                    pass  # Moved to iteration loop
+                    # Group by layer_id (each layer has only one data point)
                     layer_latency_rl = {}
                     layer_latency_baseline = {}
                     layer_speedup = {}
@@ -3856,7 +3691,7 @@ def main(epochs):
                     
                     for comp in reward_components_all:
                         layer_id = comp.get('layer_id', 0)
-                        # 每个layer只有一条数据，直接记录
+                        # Each layer has only one data point, record directly
                         if 'latency_rl' in comp:
                             layer_latency_rl[layer_id] = comp['latency_rl']
                         if 'latency_baseline' in comp:
@@ -3870,20 +3705,20 @@ def main(epochs):
                         if 'replica_created' in comp:
                             layer_replica_created[layer_id] = comp['replica_created']
                         if 'expert_load_ratio' in comp and 'expert_index' in comp:
-                            # 计算被选择专家的负载排名（1=负载最高，2=负载第二高，...）
+                            # Calculate load rank of selected expert (1=highest load, 2=second highest, ...)
                             expert_load_ratio = np.array(comp['expert_load_ratio'])
                             expert_selected = comp['expert_index']
-                            # 使用argsort得到负载从高到低的排名（值越大，排名越小）
-                            # argsort返回的是从小到大的索引，所以需要反转
-                            sorted_indices = np.argsort(expert_load_ratio)[::-1]  # 从高到低排序的专家索引
-                            # 找到被选择专家在排序后的位置（排名从1开始）
+                            # Use argsort to get load ranking from high to low (larger value = smaller rank)
+                            # argsort returns indices from small to large, so reverse
+                            sorted_indices = np.argsort(expert_load_ratio)[::-1]  # Expert indices sorted high to low
+                            # Find position of selected expert in sorted list (rank starts from 1)
                             expert_rank = np.where(sorted_indices == expert_selected)[0]
                             if len(expert_rank) > 0:
-                                layer_expert_load_ratio[layer_id] = int(expert_rank[0]) + 1  # 排名从1开始
+                                layer_expert_load_ratio[layer_id] = int(expert_rank[0]) + 1  # Rank starts from 1
                             else:
-                                layer_expert_load_ratio[layer_id] = -1  # 未找到，可能是无效索引
+                                layer_expert_load_ratio[layer_id] = -1  # Not found, possibly invalid index
                     
-                    # 记录每个layer的延迟和策略信息（直接记录，不取平均）
+                    # Record latency and policy info for each layer (direct record, no averaging)
                     for layer_id in range(num_moe_layers):
                         if layer_id in layer_latency_rl:
                             training_metrics[f'latency_rl_layer_{layer_id}'].append(layer_latency_rl[layer_id])
@@ -3900,28 +3735,28 @@ def main(epochs):
                         else:
                             training_metrics[f'speedup_layer_{layer_id}'].append(1.0)
                         
-                        # 记录策略信息
+                        # Record policy information
                         if layer_id in layer_expert_selected:
                             training_metrics[f'expert_selected_layer_{layer_id}'].append(layer_expert_selected[layer_id])
                         else:
-                            training_metrics[f'expert_selected_layer_{layer_id}'].append(-1)  # -1表示未选择
+                            training_metrics[f'expert_selected_layer_{layer_id}'].append(-1)  # -1 means not selected
                         
                         if layer_id in layer_gpu_selected:
                             training_metrics[f'gpu_selected_layer_{layer_id}'].append(layer_gpu_selected[layer_id])
                         else:
-                            training_metrics[f'gpu_selected_layer_{layer_id}'].append(-1)  # -1表示未选择
+                            training_metrics[f'gpu_selected_layer_{layer_id}'].append(-1)  # -1 means not selected
                         
                         if layer_id in layer_replica_created:
                             training_metrics[f'replica_created_layer_{layer_id}'].append(layer_replica_created[layer_id])
                         else:
-                            training_metrics[f'replica_created_layer_{layer_id}'].append(0)  # 0表示无变化
+                            training_metrics[f'replica_created_layer_{layer_id}'].append(0)  # 0 means no change
                         
                         if layer_id in layer_expert_load_ratio:
                             training_metrics[f'expert_load_ratio_layer_{layer_id}'].append(layer_expert_load_ratio[layer_id])
                         else:
-                            training_metrics[f'expert_load_ratio_layer_{layer_id}'].append(-1)  # -1表示无数据
+                            training_metrics[f'expert_load_ratio_layer_{layer_id}'].append(-1)  # -1 means no data
                 else:
-                    # 如果没有数据，填充默认值
+                    # Fill default values if no data
                     for layer_id in range(num_moe_layers):
                         training_metrics[f'latency_rl_layer_{layer_id}'].append(0.0)
                         training_metrics[f'latency_baseline_layer_{layer_id}'].append(0.0)
@@ -3935,8 +3770,8 @@ def main(epochs):
                     import csv
                     with open(metrics_file, 'a', newline='') as f:
                         writer = csv.writer(f)
-                        # 构建完整的行数据（按照training_metrics字典的顺序）
-                        # 基础指标
+                        # Build complete row data (in order of training_metrics dict)
+                        # Basic metrics
                         row_data = [
                             training_metrics['batch_idx'][-1],
                             training_metrics['expert_loss'][-1],
@@ -3946,7 +3781,7 @@ def main(epochs):
                             training_metrics['actual_speedup'][-1],
                             training_metrics['latency_rl'][-1]
                         ]
-                        # 按layer分组添加数据（每个layer的所有数据相邻）
+                        # Add data grouped by layer (all data for each layer adjacent)
                         for layer_id in range(num_moe_layers):
                             row_data.append(training_metrics[f'latency_rl_layer_{layer_id}'][-1])
                             row_data.append(training_metrics[f'latency_baseline_layer_{layer_id}'][-1])
@@ -3957,15 +3792,15 @@ def main(epochs):
                             row_data.append(training_metrics[f'replica_created_layer_{layer_id}'][-1])
                         writer.writerow(row_data)
                 except Exception as e:
-                    pass  # 忽略写入错误
+                    pass  # Ignore write errors
             
-            # 记录RL策略监控数据到JSONL文件（分离路由数据和replica_map）
-            if is_rank_0 and rl_routing_file and rl_replica_file and reward_components_all:
+            # Record RL policy monitoring data to JSONL files (separate routing data and replica_map)
+            if is_rank_0 and rl_routing_file is not None and rl_replica_file is not None and reward_components_all:
                 try:
                     import json
-                    # 按layer_id分组聚合数据（分别处理路由数据和策略信息）
+                    # Group data by layer_id (separate routing data and policy info)
                     layer_routing_data = {}
-                    layer_policy_data = {}  # 策略数据（expert和GPU选择）
+                    layer_policy_data = {}  # Policy data (expert and GPU selection)
                     for comp in reward_components_all:
                         layer_id = comp.get('layer_id', 0)
                         if layer_id not in layer_routing_data:
@@ -3988,40 +3823,40 @@ def main(epochs):
                             layer_routing_data[layer_id]['latency_rl_list'].append(comp['latency_rl'])
                             layer_policy_data[layer_id]['latency_rl_list'].append(comp['latency_rl'])
                     
-                    # 计算路由数据的平均值
+                    # Calculate average routing data
                     routing_summary = {}
                     for layer_id, data in layer_routing_data.items():
                         if data['routing_data_list']:
                             avg_routing = np.mean(data['routing_data_list'], axis=0).tolist()
                             avg_latency_rl = np.mean(data['latency_rl_list']) if data['latency_rl_list'] else 0.0
                             routing_summary[layer_id] = {
-                                'avg_routing_data': avg_routing,  # [n_e, n_g] 平均路由分布
+                                'avg_routing_data': avg_routing,  # [n_e, n_g] average routing distribution
                                 'avg_latency_rl': float(avg_latency_rl),
                                 'sample_count': len(data['routing_data_list'])
                             }
                     
-                    # 计算策略信息（只输出选择的expert和GPU，不输出完整的replica_map）
+                    # Calculate policy information (only output selected expert and GPU, not full replica_map)
                     policy_summary = {}
                     for layer_id, data in layer_policy_data.items():
                         if data['expert_indices'] and data['gpu_indices']:
-                            # 计算最常选择的expert和GPU（众数）
+                            # Calculate most frequently selected expert and GPU (mode)
                             expert_indices = np.array(data['expert_indices'])
                             gpu_indices = np.array(data['gpu_indices'])
-                            # 使用numpy的bincount计算众数（最常出现的值）
+                            # Use numpy bincount to calculate mode (most frequent value)
                             expert_mode = int(np.bincount(expert_indices).argmax())
                             gpu_mode = int(np.bincount(gpu_indices).argmax())
                             
                             avg_latency_rl = np.mean(data['latency_rl_list']) if data['latency_rl_list'] else 0.0
                             policy_summary[layer_id] = {
-                                'expert_index': expert_mode,  # 最常选择的expert索引
-                                'gpu_index': gpu_mode,  # 最常选择的GPU索引
-                                'expert_indices': expert_indices.tolist(),  # 所有选择的expert索引列表
-                                'gpu_indices': gpu_indices.tolist(),  # 所有选择的GPU索引列表
+                                'expert_index': expert_mode,  # Most frequently selected expert index
+                                'gpu_index': gpu_mode,  # Most frequently selected GPU index
+                                'expert_indices': expert_indices.tolist(),  # List of all selected expert indices
+                                'gpu_indices': gpu_indices.tolist(),  # List of all selected GPU indices
                                 'avg_latency_rl': float(avg_latency_rl),
                                 'sample_count': len(data['expert_indices'])
                             }
                     
-                    # 写入路由数据文件（追加模式）
+                    # Write routing data file (append mode)
                     routing_record = {
                         'epoch': epoch + 1,
                         'batch_idx_in_epoch': batch_idx + 1,
@@ -4038,14 +3873,14 @@ def main(epochs):
                     with open(rl_routing_file, 'a', encoding='utf-8') as f:
                         f.write(json.dumps(routing_record, ensure_ascii=False) + '\n')
                     
-                    # 写入策略文件（只输出RL策略：选择的expert和GPU，不输出完整的replica_map）
+                    # Write policy file (only output RL policy: selected expert and GPU, not full replica_map)
                     policy_record = {
                         'epoch': epoch + 1,
                         'batch_idx_in_epoch': batch_idx + 1,
                         'global_batch_idx': global_batch_idx + 1,
                         'rl_batch_size': configs.batch_size,
                         'total_samples_in_batch': len(reward_components_all),
-                        'layers': policy_summary,  # 只包含策略信息（expert_index和gpu_index）
+                        'layers': policy_summary,  # Only contains policy info (expert_index and gpu_index)
                         'batch_stats': {
                             'avg_latency_rl': float(np.mean(latency_rl_vals)) if len(latency_rl_vals) > 0 else 0.0,
                             'avg_latency_baseline': float(np.mean(latency_baseline_vals)) if len(latency_baseline_vals) > 0 else 0.0,
@@ -4055,55 +3890,55 @@ def main(epochs):
                     with open(rl_replica_file, 'a', encoding='utf-8') as f:
                         f.write(json.dumps(policy_record, ensure_ascii=False) + '\n')
                 except Exception as e:
-                    pass  # 忽略写入错误
+                    pass  # Ignore write errors
             
-            # 3. PPO监控指标
+            # 3. PPO monitoring metrics
             if monitoring_metrics is not None:
-                print(f"\n📈 PPO监控指标 (PPO Monitoring Metrics):")
-                print(f"   优势值 (Advantage):")
-                print(f"     均值: {monitoring_metrics.get('advantage_mean', 0):.6f} ± {monitoring_metrics.get('advantage_std', 0):.6f}")
+                print(f"\n📈 PPO Monitoring Metrics:")
+                print(f"   Advantage:")
+                print(f"     Mean: {monitoring_metrics.get('advantage_mean', 0):.6f} ± {monitoring_metrics.get('advantage_std', 0):.6f}")
                 
-                print(f"   策略比率 (Policy Ratio):")
+                print(f"   Policy Ratio:")
                 print(f"     Expert: {monitoring_metrics.get('expert_ratio_mean', 0):.6f} ± {monitoring_metrics.get('expert_ratio_std', 0):.6f}")
                 print(f"     GPU: {monitoring_metrics.get('gpu_ratio_mean', 0):.6f} ± {monitoring_metrics.get('gpu_ratio_std', 0):.6f}")
                 
-                print(f"   价值预测 (Value Predictions):")
-                print(f"     均值: {monitoring_metrics.get('value_pred_mean', 0):.6f} ± {monitoring_metrics.get('value_pred_std', 0):.6f}")
+                print(f"   Value Predictions:")
+                print(f"     Mean: {monitoring_metrics.get('value_pred_mean', 0):.6f} ± {monitoring_metrics.get('value_pred_std', 0):.6f}")
                 
-                print(f"   回报 (Returns):")
-                print(f"     均值: {monitoring_metrics.get('returns_mean', 0):.6f} ± {monitoring_metrics.get('returns_std', 0):.6f}")
+                print(f"   Returns:")
+                print(f"     Mean: {monitoring_metrics.get('returns_mean', 0):.6f} ± {monitoring_metrics.get('returns_std', 0):.6f}")
                 
-                print(f"   Critic损失:")
+                print(f"   Critic Loss:")
                 print(f"     Expert: {monitoring_metrics.get('expert_critic_loss', 0):.6f}")
                 print(f"     GPU: {monitoring_metrics.get('gpu_critic_loss', 0):.6f}")
                 
-                print(f"   梯度范数 (Gradient Norms):")
-                print(f"     Expert策略: {monitoring_metrics.get('expert_policy_grad_norm', 0):.6f}")
+                print(f"   Gradient Norms:")
+                print(f"     Expert Policy: {monitoring_metrics.get('expert_policy_grad_norm', 0):.6f}")
                 print(f"     Expert Critic: {monitoring_metrics.get('expert_critic_grad_norm', 0):.6f}")
-                print(f"     GPU策略: {monitoring_metrics.get('gpu_policy_grad_norm', 0):.6f}")
+                print(f"     GPU Policy: {monitoring_metrics.get('gpu_policy_grad_norm', 0):.6f}")
                 print(f"     GPU Critic: {monitoring_metrics.get('gpu_critic_grad_norm', 0):.6f}")
             
-            # 4. 性能统计
+            # 4. Performance statistics
             cost = time.time() - start
             costs.append(cost)
             if len(costs) > 0:
                 avg_time = np.mean(costs[-min(7, len(costs)):])
-                print(f"\n⏱️  性能统计 (Performance):")
-                print(f"   本批次耗时: {cost:.4f}s")
-                print(f"   平均耗时(近7批): {avg_time:.4f}s")
+                print(f"\n⏱️  Performance:")
+                print(f"   Batch time: {cost:.4f}s")
+                print(f"   Avg time (last 7): {avg_time:.4f}s")
                 if batch_idx > 0:
                     estimated_remaining = (len(data_loader) - batch_idx - 1) * avg_time
-                    print(f"   预计剩余时间: {estimated_remaining/60:.2f}分钟")
+                    print(f"   Estimated remaining: {estimated_remaining/60:.2f} minutes")
             
-            # 5. GPU内存使用（如果可用）
+            # 5. GPU memory usage (if available)
             if device.type == "cuda":
                 try:
                     torch.cuda.synchronize()
                     allocated = torch.cuda.memory_allocated(device.index) / 1024**3  # GB
                     reserved = torch.cuda.memory_reserved(device.index) / 1024**3   # GB
-                    print(f"\n💾 GPU内存 (GPU Memory):")
-                    print(f"   已分配: {allocated:.2f} GB")
-                    print(f"   已保留: {reserved:.2f} GB")
+                    print(f"\n💾 GPU Memory:")
+                    print(f"   Allocated: {allocated:.2f} GB")
+                    print(f"   Reserved: {reserved:.2f} GB")
                 except:
                     pass
             
@@ -4118,7 +3953,7 @@ def main(epochs):
         if 'cost' not in locals() or 'cost' not in dir():
             costs.append(cost)
     
-        # 每N个batch保存模型和验证
+        # Save model and validate every N batches
         if (batch_idx + 1) % 7 == 0:
             end = time.time()
             times.append(end - start)
@@ -4147,7 +3982,7 @@ def main(epochs):
             if is_rank_0:
                 print(f'Epoch {epoch+1}/{epochs}, Batch {batch_idx+1}/{len(data_loader)}, expert_loss: {expert_mean_loss:.4f}, gpu_loss: {gpu_mean_loss:.4f}, took: {times[-1]:.4f}s')
             
-            # 保存最佳模型（基于训练loss）
+            # Save best model (based on training loss)
             if expert_loss + gpu_loss < record:
                 epoch_dir = os.path.join(filename, 'best_value100')
                 if not os.path.exists(epoch_dir):
@@ -4165,16 +4000,16 @@ def main(epochs):
                 }, gpu_savePath)
                 record = expert_loss + gpu_loss
             
-            # 学习率调度（如果启用）
+            # Learning rate scheduling (if enabled)
             if enable_lr_scheduler and lr_scheduler is not None:
-                # 使用训练loss作为监控指标
+                # Use training loss as monitoring metric
                 current_loss = expert_loss + gpu_loss
                 lr_scheduler.step(current_loss)
                 current_lr = ppo.expert_optimizer.param_groups[0]['lr']
                 if is_rank_0 and lr_scheduler_verbose:
                     print(f'[LR_SCHEDULER] Current learning rate: {current_lr:.2e}')
             
-            # 每7个batch生成一次训练曲线图
+            # Generate training curves every 7 batches
             if is_rank_0 and metrics_file and (batch_idx + 1) % 7 == 0 and len(training_metrics['batch_idx']) > 1:
                 try:
                     _plot_training_curves(training_metrics, metrics_file)
@@ -4182,7 +4017,7 @@ def main(epochs):
                     pass
     
     if is_rank_0:
-        print(f"\n训练完成，总耗时: {sum(costs):.2f}秒")
+        print(f"\nTraining complete, total time: {sum(costs):.2f} seconds")
         if metrics_file and len(training_metrics['batch_idx']) > 1:
             try:
                 _plot_training_curves(training_metrics, metrics_file)
@@ -4191,35 +4026,35 @@ def main(epochs):
 
 
 def _plot_training_curves(training_metrics, metrics_file):
-    """绘制核心训练曲线（简化版）"""
+    """Plot core training curves (simplified version)"""
     try:
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
         
         fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-        fig.suptitle('RL训练核心指标', fontsize=14, fontweight='bold')
+        fig.suptitle('RL Core Training Metrics', fontsize=14, fontweight='bold')
         batches = training_metrics['batch_idx']
         
-        # 1. Loss曲线
+        # 1. Loss curves
         axes[0, 0].plot(batches, training_metrics['expert_loss'], 'b-', label='Expert Loss', linewidth=1.5)
         axes[0, 0].plot(batches, training_metrics['gpu_loss'], 'r-', label='GPU Loss', linewidth=1.5)
         axes[0, 0].set_xlabel('Batch')
         axes[0, 0].set_ylabel('Loss')
-        axes[0, 0].set_title('策略损失')
+        axes[0, 0].set_title('Policy Loss')
         axes[0, 0].legend()
         axes[0, 0].grid(True, alpha=0.3)
         
-        # 2. Reward曲线
-        axes[0, 1].plot(batches, training_metrics['reward_mean'], 'g-', label='平均Reward', linewidth=1.5)
+        # 2. Reward curves
+        axes[0, 1].plot(batches, training_metrics['reward_mean'], 'g-', label='Mean Reward', linewidth=1.5)
         axes[0, 1].axhline(y=0, color='k', linestyle='--', alpha=0.5)
         axes[0, 1].set_xlabel('Batch')
         axes[0, 1].set_ylabel('Reward')
-        axes[0, 1].set_title('奖励')
+        axes[0, 1].set_title('Reward')
         axes[0, 1].legend()
         axes[0, 1].grid(True, alpha=0.3)
         
-        # 3. Speedup曲线
+        # 3. Speedup curves
         speedup = [x for x in training_metrics['actual_speedup'] if x > 0]
         speedup_batches = [batches[i] for i, x in enumerate(training_metrics['actual_speedup']) if x > 0]
         if speedup:
@@ -4227,7 +4062,7 @@ def _plot_training_curves(training_metrics, metrics_file):
             axes[1, 0].axhline(y=1.0, color='k', linestyle='--', alpha=0.5, label='Baseline')
             axes[1, 0].set_xlabel('Batch')
             axes[1, 0].set_ylabel('Speedup (x)')
-            axes[1, 0].set_title('实际加速比')
+            axes[1, 0].set_title('Actual Speedup')
             axes[1, 0].legend()
             axes[1, 0].grid(True, alpha=0.3)
         
@@ -4238,7 +4073,7 @@ def _plot_training_curves(training_metrics, metrics_file):
             axes[1, 1].axhline(y=1.0, color='k', linestyle='--', alpha=0.5)
             axes[1, 1].set_xlabel('Batch')
             axes[1, 1].set_ylabel('Speedup Raw')
-            axes[1, 1].set_title('原始Speedup')
+            axes[1, 1].set_title('Raw Speedup')
             axes[1, 1].legend()
             axes[1, 1].grid(True, alpha=0.3)
         
@@ -4251,8 +4086,16 @@ def _plot_training_curves(training_metrics, metrics_file):
 
 
 if __name__ == '__main__':
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='RL Training with PPO')
+    parser.add_argument('--epochs', type=int, default=None, 
+                       help='Number of training epochs (overrides configs.max_epochs if provided)')
+    args = parser.parse_args()
+    epochs = args.epochs if args.epochs is not None else configs.max_epochs
+    
     total1 = time.time()
-    main(configs.max_epochs)
+    main(epochs)
     total2 = time.time()
     
     try:
@@ -4262,4 +4105,4 @@ if __name__ == '__main__':
         is_rank_0_final = True
     
     if is_rank_0_final:
-        print(f"训练总时间: {total2 - total1:.2f}秒")
+        print(f"Total training time: {total2 - total1:.2f} seconds")

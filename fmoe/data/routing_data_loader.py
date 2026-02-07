@@ -28,7 +28,9 @@ class RoutingTrajectoryDataset(Dataset):
         feature_mode: str = 'flatten',  # 'flatten': 展平为n_e*n_g, 'expert': 按专家特征
         normalize: bool = True,  # 是否归一化
         max_trajectories: Optional[int] = None,  # 最多加载多少个轨迹
-        min_trajectory_length: int = 100  # 最小轨迹长度（过滤太短的轨迹）
+        min_trajectory_length: int = 100,  # 最小轨迹长度（过滤太短的轨迹）
+        num_layers: Optional[int] = None,  # 总layer数（如果时间轴按layer轮流记录）
+        layer_index: Optional[int] = None,  # 要抽取的layer索引（0 <= layer_index < num_layers）
     ):
         """
         Args:
@@ -48,12 +50,80 @@ class RoutingTrajectoryDataset(Dataset):
         self.feature_mode = feature_mode
         self.normalize = normalize
         self.min_trajectory_length = min_trajectory_length
+        self.num_layers = num_layers
+        self.layer_index = layer_index
         
         # 加载所有轨迹文件
         self.trajectories = []
         self.trajectory_metadata = []
         
         self._load_trajectories(max_trajectories)
+        
+        # 如果指定了num_layers和layer_index，则按照layer拆分时间轴
+        # 假设trajectory按 layer 0..L-1 依次记录，然后下一轮再重复
+        if self.num_layers is not None and self.layer_index is not None:
+            if not (0 <= self.layer_index < self.num_layers):
+                raise ValueError(
+                    f"无效的layer_index={self.layer_index}，应在[0, {self.num_layers-1}]区间内"
+                )
+            
+            print(
+                f"按layer拆分轨迹: num_layers={self.num_layers}, "
+                f"当前layer_index={self.layer_index}"
+            )
+            new_trajectories = []
+            new_metadata = []
+            for traj, meta in zip(self.trajectories, self.trajectory_metadata):
+                if traj.ndim != 3:
+                    raise ValueError(
+                        f"期望trajectory为3维 [T, n_e, n_g]，但得到shape={traj.shape}"
+                    )
+                
+                T, n_e, n_g = traj.shape
+                if T < self.num_layers:
+                    print(
+                        f"警告: 轨迹长度T={T} 小于num_layers={self.num_layers}，"
+                        f"无法按layer拆分，跳过该轨迹: {meta.get('file_path', '')}"
+                    )
+                    continue
+                
+                # 为了保证能够整除，必要时截断到最近的完整轮数
+                full_steps = (T // self.num_layers) * self.num_layers
+                if full_steps != T:
+                    print(
+                        f"警告: 轨迹长度T={T} 不是num_layers={self.num_layers}的整数倍，"
+                        f"截断为full_steps={full_steps}: {meta.get('file_path', '')}"
+                    )
+                    traj = traj[:full_steps]
+                    T = full_steps
+                
+                # 按照layer_index从时间轴上每隔num_layers取一个时间步
+                # 对应: step0-layer0..L-1, step1-layer0..L-1, ...
+                layer_traj = traj[self.layer_index::self.num_layers]  # [T_layer, n_e, n_g]
+                # 对按layer拆分后的轨迹，最小长度要求应该以“能否形成至少一个样本”为主，
+                # 即至少需要 seq_len + pred_len 步，而不是继续沿用原始的min_trajectory_length。
+                required_length = self.seq_len + self.pred_len
+                if layer_traj.shape[0] < required_length:
+                    print(
+                        f"警告: layer {self.layer_index} 的轨迹长度 "
+                        f"{layer_traj.shape[0]} < 最小样本长度 {required_length}，跳过"
+                    )
+                    continue
+                
+                new_trajectories.append(layer_traj)
+                meta_copy = dict(meta)
+                meta_copy['layer_index'] = self.layer_index
+                meta_copy['num_layers'] = self.num_layers
+                new_metadata.append(meta_copy)
+            
+            if len(new_trajectories) == 0:
+                raise ValueError(
+                    f"在按layer拆分后，没有得到任何有效轨迹，"
+                    f"请检查num_layers={self.num_layers}或layer_index={self.layer_index}"
+                )
+            
+            self.trajectories = new_trajectories
+            self.trajectory_metadata = new_metadata
         
         # 创建样本（滑动窗口）
         self.samples = self._create_samples()

@@ -51,18 +51,61 @@ torch::Tensor _global_scatter(
         torch::Tensor global_expert_count,
         long batch_size, long n_workers) {
     CHECK_INPUT(input_buf);
+    
+    // CRITICAL FIX: 确保local_expert_count和global_expert_count在CUDA设备上
+    // 如果它们在CPU上，将它们移到与input_buf相同的CUDA设备
+    auto target_device = input_buf.device();
+    TORCH_CHECK(target_device.is_cuda(), "input_buf must be on CUDA device");
+    
+    // 强制移动到CUDA设备并确保连续
+    if (!local_expert_count.device().is_cuda() || local_expert_count.device() != target_device) {
+        local_expert_count = local_expert_count.to(target_device).contiguous();
+    } else if (!local_expert_count.is_contiguous()) {
+        local_expert_count = local_expert_count.contiguous();
+    }
+    
+    if (!global_expert_count.device().is_cuda() || global_expert_count.device() != target_device) {
+        global_expert_count = global_expert_count.to(target_device).contiguous();
+    } else if (!global_expert_count.is_contiguous()) {
+        global_expert_count = global_expert_count.contiguous();
+    }
+    
+    // 再次验证设备（防御性编程）
+    TORCH_CHECK(local_expert_count.device().is_cuda() && local_expert_count.device() == target_device,
+                "local_expert_count must be on CUDA device ", target_device);
+    TORCH_CHECK(global_expert_count.device().is_cuda() && global_expert_count.device() == target_device,
+                "global_expert_count must be on CUDA device ", target_device);
 
     auto n_expert = local_expert_count.size(0) / n_workers;
     auto in_feat = input_buf.size(1);
     auto global_input_buf = input_buf.new_empty({batch_size, in_feat});
     auto smgr = getCudaStreamManager(input_buf.device().index());
 
+    // CRITICAL FIX: 在将count复制到CPU之前，必须同步CUDA流
+    // 确保CUDA版本已经完成所有写入操作，否则CPU版本可能读取到旧值
+    // 这会导致NCCL通信大小计算错误，进而导致死锁
+    cudaStreamSynchronize(smgr->torchStream());
+    
+    // CRITICAL FIX: fmoe_cuda_global_scatter_impl在CPU代码中访问count指针
+    // 需要将count复制到CPU，然后传递CPU指针
+    // 但NCCL调用需要CUDA指针，所以我们需要同时保留CUDA和CPU版本
+    auto local_expert_count_cpu = local_expert_count.cpu().contiguous();
+    auto global_expert_count_cpu = global_expert_count.cpu().contiguous();
+    
+    // 确保CUDA版本也是连续的（用于NCCL）
+    if (!local_expert_count.is_contiguous()) {
+        local_expert_count = local_expert_count.contiguous();
+    }
+    if (!global_expert_count.is_contiguous()) {
+        global_expert_count = global_expert_count.contiguous();
+    }
+
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16,
             input_buf.scalar_type(), "fmoe_cuda_global_scatter", ([&] {
         fmoe_cuda_global_scatter_impl<scalar_t>(
             input_buf.data_ptr<scalar_t>(),
-            local_expert_count.data_ptr<long>(),
-            global_expert_count.data_ptr<long>(),
+            local_expert_count_cpu.data_ptr<long>(),
+            global_expert_count_cpu.data_ptr<long>(),
             global_input_buf.data_ptr<scalar_t>(),
             in_feat, n_expert, n_workers,
             smgr
@@ -77,18 +120,60 @@ torch::Tensor _global_gather(
         torch::Tensor global_expert_count,
         long batch_size, long n_workers) {
     CHECK_INPUT(output_buf);
+    
+    // CRITICAL FIX: 确保local_expert_count和global_expert_count在CUDA设备上
+    // 如果它们在CPU上，将它们移到与output_buf相同的CUDA设备
+    auto target_device = output_buf.device();
+    TORCH_CHECK(target_device.is_cuda(), "output_buf must be on CUDA device");
+    
+    // 强制移动到CUDA设备并确保连续
+    if (!local_expert_count.device().is_cuda() || local_expert_count.device() != target_device) {
+        local_expert_count = local_expert_count.to(target_device).contiguous();
+    } else if (!local_expert_count.is_contiguous()) {
+        local_expert_count = local_expert_count.contiguous();
+    }
+    
+    if (!global_expert_count.device().is_cuda() || global_expert_count.device() != target_device) {
+        global_expert_count = global_expert_count.to(target_device).contiguous();
+    } else if (!global_expert_count.is_contiguous()) {
+        global_expert_count = global_expert_count.contiguous();
+    }
+    
+    // 再次验证设备（防御性编程）
+    TORCH_CHECK(local_expert_count.device().is_cuda() && local_expert_count.device() == target_device,
+                "local_expert_count must be on CUDA device ", target_device);
+    TORCH_CHECK(global_expert_count.device().is_cuda() && global_expert_count.device() == target_device,
+                "global_expert_count must be on CUDA device ", target_device);
 
     auto n_expert = local_expert_count.size(0) / n_workers;
     auto out_feat = output_buf.size(1);
     auto local_output_buf = output_buf.new_empty({batch_size, out_feat});
     auto smgr = getCudaStreamManager(output_buf.device().index());
 
+    // CRITICAL FIX: 在将count复制到CPU之前，必须同步CUDA流
+    // 确保CUDA版本已经完成所有写入操作，否则CPU版本可能读取到旧值
+    // 这会导致NCCL通信大小计算错误，进而导致死锁
+    cudaStreamSynchronize(smgr->torchStream());
+    
+    // CRITICAL FIX: fmoe_cuda_global_gather_impl在CPU代码中访问count指针
+    // 需要将count复制到CPU，然后传递CPU指针
+    auto local_expert_count_cpu = local_expert_count.cpu().contiguous();
+    auto global_expert_count_cpu = global_expert_count.cpu().contiguous();
+    
+    // 确保CUDA版本也是连续的（用于NCCL，虽然实际上NCCL只需要值）
+    if (!local_expert_count.is_contiguous()) {
+        local_expert_count = local_expert_count.contiguous();
+    }
+    if (!global_expert_count.is_contiguous()) {
+        global_expert_count = global_expert_count.contiguous();
+    }
+
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16,
             output_buf.scalar_type(), "fmoe_cuda_global_gather", ([&] {
         fmoe_cuda_global_gather_impl<scalar_t>(
             output_buf.data_ptr<scalar_t>(),
-            local_expert_count.data_ptr<long>(),
-            global_expert_count.data_ptr<long>(),
+            local_expert_count_cpu.data_ptr<long>(),
+            global_expert_count_cpu.data_ptr<long>(),
             local_output_buf.data_ptr<scalar_t>(),
             out_feat, n_expert, n_workers,
             smgr

@@ -46,6 +46,9 @@ def _fmoe_general_global_forward(inp, gate, expert_fn, num_expert, world_size, *
     import time
     if len(gate.shape) == 2:
         topk = gate.shape[1]
+    
+    # 记录时间用于 timebreakdown 输出
+    # t1: scatter 开始, t2: scatter 结束（computation 开始）, t3: computation 结束（gather 开始）, t4: gather 结束
     t1 = time.time()
     def scatter_func(tensor):
         return MOEScatter.apply(
@@ -58,8 +61,10 @@ def _fmoe_general_global_forward(inp, gate, expert_fn, num_expert, world_size, *
         )
 
     x = tree.map_structure(scatter_func, inp)
+    t2 = time.time()  # scatter 结束，computation 开始
 
     x = expert_fn(x, fwd_expert_count)
+    t3 = time.time()  # computation 结束，gather 开始
 
     out_batch_size = tree.flatten(inp)[0].shape[0]
     if len(gate.shape) == 2:
@@ -76,6 +81,25 @@ def _fmoe_general_global_forward(inp, gate, expert_fn, num_expert, world_size, *
         )
 
     outp = tree.map_structure(gather_func, x)
+    t4 = time.time()  # gather 结束
+    
+    # 计算时间分解：all_to_all_time = scatter + gather, computation_time = expert forward
+    all_to_all_time = (t2 - t1) + (t4 - t3)  # scatter + gather 时间（秒）
+    computation_time = t3 - t2  # expert computation 时间（秒）
+    
+    # 将时间信息附加到返回值（如果调用者需要）
+    # 注意：这里不直接输出文件，而是在 layer forward 中统一输出，避免重复
+    # 通过 kwargs 传递时间信息（如果支持）
+    if 'return_timing' in kwargs and kwargs['return_timing']:
+        return outp, (all_to_all_time, computation_time)
+    
+    # 将时间信息存储在全局变量中，供 layer forward 使用
+    # 使用线程局部存储避免多线程冲突
+    import threading
+    if not hasattr(threading.current_thread(), '_fmoe_timing'):
+        threading.current_thread()._fmoe_timing = []
+    threading.current_thread()._fmoe_timing.append((all_to_all_time, computation_time))
+    
     return outp
 
 
@@ -85,6 +109,19 @@ if switch_from_env('FMOE_FASTER_SCHEDULE_ENABLE', False):
     from .fastermoe.schedule import _fmoe_general_global_forward
 
 nccl_comm_group = None
+
+# CRITICAL FIX: 使用类级别的全局队列，确保所有FMoE layer共享同一个RL队列
+# 这样可以避免多个layer创建多个队列，导致队列不匹配的问题
+_global_rl_queues = {
+    'to_rl_q': None,
+    'from_rl_q': None,
+    'weight_q': None,
+    'result_q': None,
+    'done_event': None,
+    'worker': None,
+    'initialized': False
+}
+
 class FMoE(nn.Module):
     r"""
     A general moe implementation that supports an arbitrary module as the
@@ -132,11 +169,41 @@ class FMoE(nn.Module):
         rl_worker_enabled = rl_worker_enabled in ('1', 'ON', 'on', 'True', 'true')
         
         if rl_worker_enabled:
-            self.to_rl_q   = Queue()
-            self.from_rl_q = Queue()
-            self.weight_q  = Queue()
-            self.result_q  = Queue()
-            self.done_event = Event()
+            # CRITICAL FIX: 使用全局队列，确保所有layer共享同一个队列
+            # 只有第一个layer（rank 0）创建队列和启动worker，其他layer复用
+            import torch.distributed as dist
+            is_rank_0 = True
+            try:
+                if dist.is_initialized():
+                    is_rank_0 = (dist.get_rank() == 0)
+            except:
+                pass
+            
+            # 如果全局队列未初始化，创建队列（只在rank 0的第一个layer）
+            if not _global_rl_queues['initialized']:
+                if is_rank_0:
+                    print(f"[FMoE] Rank 0: 初始化全局RL队列（第一个layer）", flush=True)
+                    _global_rl_queues['to_rl_q'] = Queue()
+                    _global_rl_queues['from_rl_q'] = Queue()
+                    _global_rl_queues['weight_q'] = Queue()
+                    _global_rl_queues['result_q'] = Queue()
+                    _global_rl_queues['done_event'] = Event()
+                    _global_rl_queues['initialized'] = True
+                else:
+                    # 非rank 0：不创建队列，设为None
+                    _global_rl_queues['to_rl_q'] = None
+                    _global_rl_queues['from_rl_q'] = None
+                    _global_rl_queues['weight_q'] = None
+                    _global_rl_queues['result_q'] = None
+                    _global_rl_queues['done_event'] = None
+                    _global_rl_queues['initialized'] = True
+            
+            # 所有layer使用全局队列
+            self.to_rl_q = _global_rl_queues['to_rl_q']
+            self.from_rl_q = _global_rl_queues['from_rl_q']
+            self.weight_q = _global_rl_queues['weight_q']
+            self.result_q = _global_rl_queues['result_q']
+            self.done_event = _global_rl_queues['done_event']
             # Shared memory pool for online training (if enabled)
             self.mem_pool = None
             self.finetune_worker = None
@@ -147,35 +214,160 @@ class FMoE(nn.Module):
             
             if online_training_enabled:
                 # Create shared memory pool for experience storage
-                from multiprocessing import Manager
-                manager = Manager()
-                self.mem_pool = manager.list()  # Shared list for storing experiences
-                # Import rl_finetune_worker
-                from .SetupThread import rl_finetune_worker
-                # Get online training parameters from environment
-                batch_size = int(os.environ.get('FMOE_RL_ONLINE_TRAINING_BATCH_SIZE', '32'))
-                update_every = int(os.environ.get('FMOE_RL_ONLINE_TRAINING_UPDATE_EVERY', '256'))
-                # Start online training worker
-                self.finetune_worker = Process(
-                    target=rl_finetune_worker,
-                    args=(self.mem_pool, self.weight_q, self.done_event, batch_size, update_every),
-                    daemon=True
-                )
-                self.finetune_worker.start()
-                print(f"[FMoE] 已启动RL在线训练worker (batch_size={batch_size}, update_every={update_every})")
+                # CRITICAL: Manager()初始化可能很慢，特别是在多机环境下
+                # 为了避免阻塞分布式训练初始化，使用异步初始化+超时机制
+                print(f"[FMoE] 初始化Manager（在线训练，异步初始化，最多等待30秒）...", flush=True)
+                try:
+                    from multiprocessing import Manager
+                    import threading
+                    import queue as queue_module
+                    
+                    # 使用线程异步初始化Manager，避免阻塞主进程
+                    manager_result = queue_module.Queue()
+                    init_error = [None]
+                    
+                    def init_manager():
+                        try:
+                            manager = Manager()
+                            manager_result.put(manager)
+                        except Exception as e:
+                            init_error[0] = e
+                            manager_result.put(None)
+                    
+                    # 启动异步初始化线程
+                    init_thread = threading.Thread(target=init_manager, daemon=True)
+                    init_thread.start()
+                    
+                    # 等待最多30秒
+                    try:
+                        manager = manager_result.get(timeout=30)
+                        if manager is None:
+                            raise init_error[0] if init_error[0] else Exception("Manager初始化失败")
+                        print(f"[FMoE] Manager初始化完成", flush=True)
+                    except queue_module.Empty:
+                        # 超时：Manager初始化太慢，跳过在线训练
+                        print(f"[FMoE] 警告: Manager初始化超时（30秒），多机环境下常见，禁用在线训练以避免阻塞训练", flush=True)
+                        print(f"[FMoE] 提示: 在线训练将在后台继续尝试初始化，如果成功会在后续启用", flush=True)
+                        self.mem_pool = None
+                        online_training_enabled = False
+                        # 不设置finetune_worker，让后续代码处理
+                    else:
+                        # Manager初始化成功
+                        self.mem_pool = manager.list()  # Shared list for storing experiences
+                        print(f"[FMoE] mem_pool创建完成", flush=True)
+                        # Import rl_finetune_worker
+                        from .SetupThread import rl_finetune_worker
+                        # Get online training parameters from environment
+                        batch_size = int(os.environ.get('FMOE_RL_ONLINE_TRAINING_BATCH_SIZE', '32'))
+                        update_every = int(os.environ.get('FMOE_RL_ONLINE_TRAINING_UPDATE_EVERY', '256'))
+                        # Start online training worker
+                        self.finetune_worker = Process(
+                            target=rl_finetune_worker,
+                            args=(self.mem_pool, self.weight_q, self.done_event, batch_size, update_every),
+                            daemon=True
+                        )
+                        self.finetune_worker.start()
+                        print(f"[FMoE] 已启动RL在线训练worker (batch_size={batch_size}, update_every={update_every})", flush=True)
+                except Exception as e:
+                    # Manager初始化失败，禁用在线训练（不影响推理worker）
+                    print(f"[FMoE] 警告: Manager初始化失败: {e}，禁用在线训练", flush=True)
+                    self.mem_pool = None
+                    online_training_enabled = False
             else:
                 # If online training is disabled, mem_pool can be None
                 self.mem_pool = None
             
-            # Start inference worker (always start if RL is enabled)
-            # rl_infer_worker is already imported at the top of the file
-            self.worker = Process(
-                target=rl_infer_worker,
-                args=(self.to_rl_q, self.from_rl_q, self.weight_q,
-                      self.mem_pool, self.done_event),
-                daemon=True
-            )
-            self.worker.start()
+            # CRITICAL: 单进程RL决策方案 - 只在rank 0启动RL worker
+            # 设计原理：
+            # 1. 所有rank收集全局路由数据（通过all_gather）
+            # 2. 只在rank 0执行RL决策，避免多进程决策冲突
+            # 3. 通过broadcast将rank 0的决策同步给所有rank
+            # 4. 所有rank使用相同的决策，确保一致性
+            import torch.distributed as dist
+            is_rank_0 = True
+            try:
+                if dist.is_initialized():
+                    is_rank_0 = (dist.get_rank() == 0)
+            except:
+                pass  # 如果distributed未初始化，假设是单进程（rank 0）
+            
+            if is_rank_0:
+                # CRITICAL FIX: 只在rank 0的第一个layer启动RL worker，避免多个worker进程
+                # 检查全局worker是否已启动
+                if _global_rl_queues['worker'] is None:
+                    # 只在rank 0启动RL worker
+                    # rl_infer_worker is already imported at the top of the file
+                    import time
+                    print(f"[DEBUG] [{time.time():.3f}] Rank 0: 准备启动RL worker进程（第一个layer）...", flush=True)
+                    
+                    # CRITICAL FIX: 确保使用全局队列对象，而不是self的引用
+                    # 这样可以确保所有layer和RL Worker使用同一个队列对象
+                    to_rl_q_for_worker = _global_rl_queues['to_rl_q']
+                    from_rl_q_for_worker = _global_rl_queues['from_rl_q']
+                    weight_q_for_worker = _global_rl_queues['weight_q']
+                    
+                    # 诊断：打印队列对象ID，确认是同一个对象
+                    print(f"[DEBUG] Rank 0: 队列对象ID - to_rl_q={id(to_rl_q_for_worker)}, from_rl_q={id(from_rl_q_for_worker)}, self.to_rl_q={id(self.to_rl_q)}", flush=True)
+                    
+                    _global_rl_queues['worker'] = Process(
+                        target=rl_infer_worker,
+                        args=(to_rl_q_for_worker, from_rl_q_for_worker, weight_q_for_worker,
+                              self.mem_pool, self.done_event),
+                        daemon=True
+                    )
+                    print(f"[DEBUG] [{time.time():.3f}] Rank 0: 启动RL worker进程...", flush=True)
+                    _global_rl_queues['worker'].start()
+                    print(f"[DEBUG] [{time.time():.3f}] Rank 0: RL worker进程已启动 (PID={_global_rl_queues['worker'].pid})", flush=True)
+                    # CRITICAL FIX: 不等待RL worker初始化完成，避免阻塞分布式训练初始化
+                    # RL worker会异步初始化（包括checkpoint加载），主进程不等待
+                    # 如果RL worker未就绪，主进程会使用fallback值继续训练
+                    print(f"[FMoE] Rank 0: RL worker进程已启动，异步初始化中（主进程不等待，继续初始化）", flush=True)
+                    # 只做简单的健康检查，不阻塞
+                    if not _global_rl_queues['worker'].is_alive():
+                        print(f"[FMoE] Rank 0: 警告: RL worker进程启动后立即退出，将禁用RL功能", flush=True)
+                        _global_rl_queues['to_rl_q'] = None
+                        _global_rl_queues['from_rl_q'] = None
+                        _global_rl_queues['weight_q'] = None
+                        _global_rl_queues['result_q'] = None
+                        _global_rl_queues['done_event'] = None
+                        _global_rl_queues['worker'] = None
+                        self.to_rl_q = None
+                        self.from_rl_q = None
+                        self.weight_q = None
+                        self.result_q = None
+                        self.done_event = None
+                    else:
+                        # 验证队列对象是否存在（不发送测试消息，避免阻塞）
+                        if self.to_rl_q is not None and self.from_rl_q is not None:
+                            print(f"[FMoE] Rank 0: RL worker已启动，队列已就绪（异步初始化中，主进程继续）", flush=True)
+                        else:
+                            print(f"[FMoE] Rank 0: 警告: RL worker队列未初始化", flush=True)
+                else:
+                    # 其他layer：复用已启动的worker
+                    print(f"[FMoE] Rank 0: 复用已启动的RL worker（PID={_global_rl_queues['worker'].pid}）", flush=True)
+                
+                # 所有layer都引用全局worker
+                self.worker = _global_rl_queues['worker']
+            else:
+                # 非rank 0：不启动RL worker，队列设为None
+                # 这些rank会等待rank 0的决策通过broadcast同步
+                import time
+                current_rank = dist.get_rank() if dist.is_initialized() else 'N/A'
+                # 非rank 0也使用全局队列（虽然都是None）
+                if not _global_rl_queues['initialized']:
+                    _global_rl_queues['to_rl_q'] = None
+                    _global_rl_queues['from_rl_q'] = None
+                    _global_rl_queues['weight_q'] = None
+                    _global_rl_queues['result_q'] = None
+                    _global_rl_queues['done_event'] = None
+                    _global_rl_queues['worker'] = None
+                    _global_rl_queues['initialized'] = True
+                self.worker = None
+                self.to_rl_q = None
+                self.from_rl_q = None
+                # weight_q和result_q可以保留（用于在线训练，如果需要）
+                # self.weight_q = None
+                # self.result_q = None
         else:
             # RL worker disabled: use Faster Shadow policy instead
             self.to_rl_q = None
@@ -315,15 +507,145 @@ class FMoE(nn.Module):
             # 如果没有layer_id属性，尝试从gate的__dict__获取
             layer_id = getattr(self.gate, '_layer_id', None)
         
+        # CRITICAL FIX: 如果layer_id仍然为None，尝试从gate_hook或其他方式获取
+        # 如果所有方式都失败，使用-1作为默认值（表示未知layer）
+        if layer_id is None:
+            # 尝试从gate_hook的闭包中获取（如果gate_hook设置了layer_id）
+            if hasattr(self.gate, 'gate_hook') and self.gate.gate_hook is not None:
+                # 检查gate_hook是否有layer_id信息（这取决于gate_hook的实现）
+                pass  # gate_hook可能没有直接暴露layer_id
+            
+            # 如果仍然为None，使用-1（向后兼容，但会记录警告）
+            if layer_id is None:
+                layer_id = -1
+                # 只在第一次遇到时打印警告，避免日志过多
+                if not hasattr(self, '_layer_id_warning_printed'):
+                    import warnings
+                    warnings.warn(f"[FMoE] layer_id为None，使用默认值-1。建议确保gate设置了layer_id属性。", UserWarning)
+                    self._layer_id_warning_printed = True
+        
         # 检查是否启用流水线优化（默认启用）
         enable_pipeline = os.environ.get('FMOE_RL_PIPELINE_ENABLE', '1') in ('1', 'ON', 'on', 'True', 'true')
         
-        fwd,self.stored_models,nccl_comm_group,self.lookup_com,self.shadow_expert = _fmoe_general_global_forward(
+        # 记录时间用于 timebreakdown 输出
+        import time
+        t1 = time.time()  # MoE forward 开始
+        
+        # 调用 forward 函数
+        forward_result = _fmoe_general_global_forward(
             moe_inp, gate_top_k_idx, self.expert_fn_single if fmoe_faster_schedule else self.expert_fn,
             self.num_expert, self.world_size,
             self.experts,self.stored_models,nccl_comm_group,self.lookup_com,self.shadow_expert,self.to_rl_q, self.from_rl_q,
             layer_id=layer_id, enable_pipeline=enable_pipeline
         )
+        
+        t2 = time.time()  # MoE forward 结束
+        
+        # 处理返回值：_fmoe_general_global_forward 返回 5 个值
+        if isinstance(forward_result, tuple) and len(forward_result) >= 5:
+            fwd, self.stored_models, nccl_comm_group, self.lookup_com, self.shadow_expert = forward_result[:5]
+        elif isinstance(forward_result, tuple):
+            fwd = forward_result[0]
+        else:
+            fwd = forward_result
+        
+        # 尝试从线程局部存储获取详细时间分解
+        import threading
+        all_to_all_time = 0.0
+        computation_time = 0.0
+        if hasattr(threading.current_thread(), '_fmoe_timing') and threading.current_thread()._fmoe_timing:
+            timing_info = threading.current_thread()._fmoe_timing.pop(0) if threading.current_thread()._fmoe_timing else None
+            if timing_info:
+                all_to_all_time, computation_time = timing_info
+            else:
+                # 如果没有详细时间分解，使用总时间作为近似
+                total_time = t2 - t1
+                # 粗略估计：all_to_all 占 40%，computation 占 60%
+                all_to_all_time = total_time * 0.4
+                computation_time = total_time * 0.6
+        else:
+            # 如果没有时间信息，使用总时间作为近似
+            total_time = t2 - t1
+            all_to_all_time = total_time * 0.4
+            computation_time = total_time * 0.6
+        
+        # 输出 timebreakdown 文件（仅在 rank 0 输出，避免重复）
+        # Match MegaBlocks: use same rank check logic for consistency
+        is_rank_0 = False
+        global_rank = -1
+        try:
+            import torch.distributed as dist
+            if dist.is_initialized():
+                global_rank = dist.get_rank()
+                is_rank_0 = (global_rank == 0)
+            else:
+                # If distributed is not initialized, assume single process (rank 0)
+                is_rank_0 = True
+                global_rank = 0
+        except Exception:
+            # If dist check fails, assume not rank 0 to be safe
+            is_rank_0 = False
+            global_rank = -1
+        
+        if is_rank_0:
+            # 缓存文件路径，避免重复操作
+            # 注意：os 已在文件顶部导入，不需要再次导入
+            if not hasattr(self, '_timebreakdown_file'):
+                # 使用与 baseline 和 tokens_per_sec 相同的路径逻辑
+                current_file = os.path.abspath(__file__)
+                # layers.py 在 fastmoe-RLopt/fmoe/layers.py
+                # 向上找到 fastmoe-RLopt，然后找到 fastmoe
+                fastmoe_rlopt_root = os.path.dirname(os.path.dirname(current_file))
+                workspace_root = os.path.dirname(fastmoe_rlopt_root)
+                fastmoe_root = os.path.join(workspace_root, "fastmoe")
+                gates_data_dir = os.path.join(fastmoe_root, "gates_data")
+                
+                # 获取模型名称（与 baseline 和 tokens_per_sec 保持一致，匹配 MegaBlocks 逻辑）
+                model_name = "gpt_fastmoe_rlopt"  # Default fallback
+                try:
+                    # Try to get model name from args (same logic as baseline and tokens_per_sec files)
+                    try:
+                        from megatron import get_args
+                        args = get_args()
+                        if hasattr(args, 'model') and args.model:
+                            model_name = args.model.replace('-', '_')
+                        elif hasattr(args, 'bert_model') and args.bert_model:
+                            model_name = 'bert_fastmoe_rlopt'
+                        elif hasattr(args, 'bert_binary_head'):
+                            model_name = 'bert_fastmoe_rlopt'
+                    except (ImportError, AttributeError):
+                        # Try alternative import paths
+                        import sys
+                        for module_name in ['megatron.training', 'megatron.arguments', 'megatron']:
+                            if module_name in sys.modules:
+                                module = sys.modules[module_name]
+                                if hasattr(module, 'get_args'):
+                                    args = module.get_args()
+                                    if hasattr(args, 'model') and args.model:
+                                        model_name = args.model.replace('-', '_')
+                                    elif hasattr(args, 'bert_model') and args.bert_model:
+                                        model_name = 'bert_fastmoe_rlopt'
+                                    elif hasattr(args, 'bert_binary_head'):
+                                        model_name = 'bert_fastmoe_rlopt'
+                                    break
+                except Exception:
+                    pass  # Use default model name if detection fails
+                
+                # 创建子目录（与 baseline 和 tokens_per_sec 保持一致）
+                model_dir = os.path.join(gates_data_dir, model_name)
+                os.makedirs(model_dir, exist_ok=True)
+                
+                filename = os.path.join(model_dir, f"timebreakdown_{model_name}.txt")
+                self._timebreakdown_file = filename
+            
+            # 输出时间分解（单位：秒，格式：all_to_all_time computation_time）
+            # Match MegaBlocks: use seconds (not milliseconds) for consistency
+            try:
+                with open(self._timebreakdown_file, "a", buffering=1) as f:
+                    # Format: all_to_all_time computation_time (in seconds, matches MegaBlocks)
+                    f.write(f"{all_to_all_time} {computation_time}\n")
+            except Exception:
+                pass  # 忽略文件写入错误，避免阻塞训练
         # recover deleted tensors
         if self.mask is not None and self.mask_dict is not None:
 

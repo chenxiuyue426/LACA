@@ -78,12 +78,14 @@ def get_rank_0_in_comm(comm):
                 root_rank = min(comm._ranks)
                 _rank_0_cache[comm_id] = root_rank
                 return root_rank
-        except:
+        except Exception:
             pass
         
         # If all methods fail, re-raise the original exception
-        raise RuntimeError(f"Failed to get rank 0 in comm: {e}. This may indicate "
-                         f"a TCPStore connection issue or NCCL initialization problem. "
-                         f"Please check if all ranks are properly initialized and "
-                         f"the network connection is stable.")
+        raise RuntimeError(
+            f"Failed to get rank 0 in comm: {e}. This may indicate "
+            f"a TCPStore connection issue or NCCL initialization problem. "
+            f"Please check if all ranks are properly initialized and "
+            f"the network connection is stable."
+        )
 

@@ -25,11 +25,9 @@ class Simulate_Env:
         self.step_count = 0
         self.number_of_experts = n_e
         self.number_of_gpus = n_g
-        self.history_window = history_window  # 历史窗口大小
-        # the task id for first column
+        self.history_window = history_window
         self.candidate = []
         
-        # Layer级别的放置方案管理（重构方案B，参考Magi的设计）
         self.enable_layer_placement = enable_layer_placement
         if num_moe_layers is None:
             self.num_moe_layers = getattr(configs, 'num_moe_layers', 12)
@@ -37,55 +35,43 @@ class Simulate_Env:
             self.num_moe_layers = num_moe_layers
         
         if self.enable_layer_placement:
-            # 参考Magi的设计：使用numpy数组，第一维是layer（更高效）
-            # 但由于batch_size可能在reset时才知道，先用占位符，在reset时初始化
             self._initialized_layer_structures = False
-            # 初始放置方案 p0: shape [num_moe_layers, batch_size, n_e, n_g]
-            # 注意：batch_size在reset时确定，所以这里先设为None
             self.initial_placements = None
-            # layer_placements: shape [max_iterations, num_moe_layers, batch_size, n_e, n_g]
-            # 使用有限的历史窗口，避免内存爆炸
             max_iterations_for_history = getattr(configs, 'max_iterations_for_placement_history', 10)
             self.max_iterations_for_history = max_iterations_for_history
             self.layer_placements = None
-            
-            # 参考Magi的保持时间机制：使用计数器管理临时副本
-            # shape: [num_moe_layers, batch_size, n_e, n_g]
             self.layer_placement_keep_time = None
-            self.model_keep_time = getattr(configs, 'model_keep_time', 1)  # 默认保持1个iteration
-            
-            # 参考Magi的current_layer追踪机制
+            self.model_keep_time = getattr(configs, 'model_keep_time', 1)
             self.current_layer = 0
         
-        # 历史记录：用于计算统计特征
-        # 关键设计：Expert负载历史应该是per-layer的，因为不同layer的expert负载模式不同
-        # GPU负载历史应该是全局的，因为GPU负载是跨layer累积的
-        self.expert_load_history = None  # 每个layer每个专家的负载历史 [num_moe_layers][batch_size][expert_id]
-        self.gpu_load_history = []       # 每个GPU的负载历史（全局，跨layer）[batch_size][gpu_id]
-        self.gpu_queue_length = None     # GPU队列长度（pending tasks）
-        self.expert_cache_hit_rate = None  # 专家缓存命中率
+        self.expert_load_history = None
+        self.gpu_load_history = None
+        self.gpu_queue_length = None
+        self.expert_cache_hit_rate = None
 
     
-    def reset(self, data,token_num,expert_size,token_size,embedding_dim):
+    def reset(self, data, token_num, expert_size, token_size, embedding_dim):
         data = np.array(data)
-        self.batch_size = 1
+        if data.ndim == 2:
+            data = data[np.newaxis, :, :]
+            self.batch_size = 1
+        elif data.ndim == 3:
+            self.batch_size = data.shape[0]
+        else:
+            raise ValueError(f"Unexpected data shape: {data.shape}, expected [batch_size, n_e, n_g] or [n_e, n_g]")
         self.expert_size = expert_size
         self.token_size = token_size
         self.token_num = token_num
         self.exp_per_gpu = self.number_of_experts // self.number_of_gpus
         self.mask_done = [0 for _ in range(self.batch_size)]
-        FLOPS = configs.FLOPS 
+        FLOPS = configs.FLOPS
         self.intra_bandwidth = configs.intra_nodebd
         self.inter_bandwidth = configs.inter_nodebd
-        gpus = min(self.number_of_gpus,configs.gpu_per_node)
+        gpus = min(self.number_of_gpus, configs.gpu_per_node)
         bandwidth = (self.intra_bandwidth * gpus +
-                     self.inter_bandwidth  * 
-                     (self.number_of_gpus - gpus)) / self.number_of_gpus
-        # bandwidth = self.inter_bandwidth if self.number_of_gpus > configs.gpu_per_node else self.intra_bandwidth
+                     self.inter_bandwidth * (self.number_of_gpus - gpus)) / self.number_of_gpus
         self.FLOPS = FLOPS
         self.bandwidth = bandwidth
-        # print("bandwidth:", bandwidth)
-        # original map
         self.history_expert_gpu = np.zeros((self.batch_size, self.number_of_experts, self.number_of_gpus), dtype=int)
         self.ori_history = np.zeros((self.batch_size, self.number_of_experts, self.number_of_gpus), dtype=int)
         self.posRewards = np.zeros((self.batch_size,1),dtype=float)
@@ -98,169 +84,107 @@ class Simulate_Env:
                     self.ori_history[:, exp, gpu] = 1
                     self.fast_history[:, exp, gpu] = 1
                     self.prophet_history[:, exp, gpu] = 1
-        self.gpu_links = np.zeros((self.batch_size, self.number_of_gpus , self.number_of_gpus , 4))
-        self.ori_gpu_links = np.zeros((self.batch_size, self.number_of_gpus , self.number_of_gpus , 4))
-        self.fast_gpu_links = np.zeros((self.batch_size, self.number_of_gpus , self.number_of_gpus , 4))
-        self.prophet_gpu_links = np.zeros((self.batch_size, self.number_of_gpus , self.number_of_gpus , 4))
+        self.gpu_links = np.zeros((self.batch_size, self.number_of_gpus, self.number_of_gpus, 4))
+        self.ori_gpu_links = np.zeros((self.batch_size, self.number_of_gpus, self.number_of_gpus, 4))
+        self.fast_gpu_links = np.zeros((self.batch_size, self.number_of_gpus, self.number_of_gpus, 4))
+        self.prophet_gpu_links = np.zeros((self.batch_size, self.number_of_gpus, self.number_of_gpus, 4))
         data_size = 4
-        # print("init gpu links")
         self.data_size = data_size
         self.gpu_per_node = configs.gpu_per_node
         
-        # 初始化历史记录结构
-        # Expert负载历史：per-layer结构 [num_moe_layers][batch_size][expert_id]
-        # 每个layer的expert负载历史独立，反映该layer特有的负载演化规律
-        if self.enable_layer_placement:
-            num_moe_layers = self.num_moe_layers
-        else:
-            # 未启用layer级别管理时，使用虚拟的layer数量（1）
-            num_moe_layers = 1
-        
-        self.expert_load_history = [[{} for _ in range(self.batch_size)] for _ in range(num_moe_layers)]
-        # GPU负载历史：全局结构 [batch_size][gpu_id]
-        # GPU负载是跨layer累积的，应该使用全局历史
-        self.gpu_load_history = [{} for _ in range(self.batch_size)]
         self.gpu_queue_length = np.zeros((self.batch_size, self.number_of_gpus), dtype=float)
         self.expert_cache_hit_rate = np.zeros((self.batch_size, self.number_of_experts), dtype=float)
         
-        # init gpu links
+        if self.enable_layer_placement:
+            self.expert_load_history = [
+                [dict() for _ in range(self.batch_size)]
+                for _ in range(self.num_moe_layers)
+            ]
+            self.gpu_load_history = [
+                [dict() for _ in range(self.batch_size)]
+                for _ in range(self.num_moe_layers)
+            ]
+        else:
+            self.expert_load_history = [dict() for _ in range(self.batch_size)]
+            self.gpu_load_history = [dict() for _ in range(self.batch_size)]
+        
         for k in range(self.batch_size):
-            # (i , j) refers to token transmitted from gpu i to gpu j 
             for i in range(self.number_of_gpus):
-                for j in range(i + 1, self.number_of_gpus):  
-                    # print(i, j)
+                for j in range(i + 1, self.number_of_gpus):
                     i_group = i // self.gpu_per_node
-                    j_group = j // self.gpu_per_node 
-                    if i_group == j_group:
-                        bandwidth = self.intra_bandwidth
-                    else:
-                        bandwidth = self.inter_bandwidth 
-                          
-                    self.gpu_links[k , i,  j,  0] = bandwidth
-                    self.gpu_links[k , j,  i,  0] = bandwidth
-                    # print(j*self.exp_per_gpu,i)
-                    # print(data.shape)
-                    # print(k, j*self.exp_per_gpu, i)
-                    # print(data[k, j*self.exp_per_gpu, i])
-                    self.gpu_links[k , i,  j,  1] = sum([data[k, exp , i] if not self.history_expert_gpu[k, exp, i] else 0 
-                                                         for exp in range(j * self.exp_per_gpu, (j + 1) * self.exp_per_gpu)])
-                    self.gpu_links[k , j,  i,  1] = sum([data[k, exp , j] if not self.history_expert_gpu[k, exp, j] else 0
-                                                         for exp in range(i * self.exp_per_gpu, (i + 1) * self.exp_per_gpu)])
-                    # print(121212121)
-                    self.gpu_links[k , i,  j,  1] = 4 * self.gpu_links[k , i,  j, 1] * token_size * data_size / (bandwidth)
-                    self.gpu_links[k , j,  i,  1] = 4 * self.gpu_links[k , j,  i, 1] * token_size * data_size / (bandwidth)
-                    # print(32131313)
-                    self.gpu_links[k, j , i , 2] = 2 * (sum(self.history_expert_gpu[k , exp, i] for exp in range(j * self.exp_per_gpu, (j + 1) * self.exp_per_gpu))) * expert_size * data_size / (bandwidth)
-                    self.gpu_links[k, i , j , 2] = 2 * (sum(self.history_expert_gpu[k , exp, j] for exp in range(i * self.exp_per_gpu, (i + 1) * self.exp_per_gpu))) * expert_size * data_size / (bandwidth)
-                    # print(124242242)
-                    self.gpu_links[k, i , j , 3] = self.gpu_links[k , i, j ,1] + self.gpu_links[k , i, j ,2]
-                    self.gpu_links[k, j , i , 3] = self.gpu_links[k , j ,i ,1] + self.gpu_links[k , j ,i, 2]
-        # init expert feature: 优化后特征维度为8维（删除固定值特征）
-        # [0]: 当前负载 (current_load)
-        # [1]: 副本数 (replica_count)
-        # [2]: 需要传输的令牌数 (tokens_to_transfer)
-        # [3]: 负载方差 (load_variance)
-        # [4]: 负载趋势 (load_trend)
-        # [5]: 副本利用率 (replica_utilization)
-        # [6]: 负载不均衡度 (load_imbalance)
-        # [7]: 预留特征
+                    j_group = j // self.gpu_per_node
+                    bandwidth = self.intra_bandwidth if i_group == j_group else self.inter_bandwidth
+                    
+                    self.gpu_links[k, i, j, 0] = bandwidth
+                    self.gpu_links[k, j, i, 0] = bandwidth
+                    self.gpu_links[k, i, j, 1] = sum([data[k, exp, i] if not self.history_expert_gpu[k, exp, i] else 0
+                                                       for exp in range(j * self.exp_per_gpu, (j + 1) * self.exp_per_gpu)])
+                    self.gpu_links[k, j, i, 1] = sum([data[k, exp, j] if not self.history_expert_gpu[k, exp, j] else 0
+                                                       for exp in range(i * self.exp_per_gpu, (i + 1) * self.exp_per_gpu)])
+                    self.gpu_links[k, i, j, 1] = 4 * self.gpu_links[k, i, j, 1] * token_size * data_size / bandwidth
+                    self.gpu_links[k, j, i, 1] = 4 * self.gpu_links[k, j, i, 1] * token_size * data_size / bandwidth
+                    self.gpu_links[k, j, i, 2] = 2 * (sum(self.history_expert_gpu[k, exp, i] for exp in range(j * self.exp_per_gpu, (j + 1) * self.exp_per_gpu))) * expert_size * data_size / bandwidth
+                    self.gpu_links[k, i, j, 2] = 2 * (sum(self.history_expert_gpu[k, exp, j] for exp in range(i * self.exp_per_gpu, (i + 1) * self.exp_per_gpu))) * expert_size * data_size / bandwidth
+                    self.gpu_links[k, i, j, 3] = self.gpu_links[k, i, j, 1] + self.gpu_links[k, i, j, 2]
+                    self.gpu_links[k, j, i, 3] = self.gpu_links[k, j, i, 1] + self.gpu_links[k, j, i, 2]
+        
         self.current_token = np.zeros((self.batch_size, self.number_of_experts, 8))
-        # print("init expert nodes")
         for exp in range(self.number_of_experts):
             for k in range(self.batch_size):
-                # 关键特征（0-2维）
                 current_load = sum(data[k, exp, :self.number_of_gpus])
                 self.current_token[k, exp, 0] = current_load
                 self.current_token[k, exp, 1] = sum(self.history_expert_gpu[k, exp, :self.number_of_gpus])
-                self.current_token[k, exp, 2] = sum([data[k, exp ,g] if self.history_expert_gpu[k , exp , g] == 0 else 0 for g in range(self.number_of_gpus)]) 
+                self.current_token[k, exp, 2] = sum([data[k, exp, g] if self.history_expert_gpu[k, exp, g] == 0 else 0 for g in range(self.number_of_gpus)])
                 
-                # 初始化所有layer的expert负载历史（在reset时，初始化为相同值）
-                # 关键设计：expert_load_history是per-layer的，reset时初始化所有layer
-                # 每个layer的expert负载历史独立，但初始值相同（因为使用相同的初始数据）
                 if self.expert_load_history is not None and len(self.expert_load_history) > 0:
                     for layer_id in range(len(self.expert_load_history)):
                         if k < len(self.expert_load_history[layer_id]):
                             if exp not in self.expert_load_history[layer_id][k]:
                                 self.expert_load_history[layer_id][k][exp] = []
-                            # 重置时，初始化所有layer的expert历史为当前负载
                             self.expert_load_history[layer_id][k][exp] = [current_load]
                 
-                # 统计特征（3-6维），初始化为0
-                self.current_token[k, exp, 3] = 0.0   # 负载方差
-                self.current_token[k, exp, 4] = 0.0   # 负载趋势
-                self.current_token[k, exp, 5] = 0.0   # 副本利用率
-                self.current_token[k, exp, 6] = 0.0   # 负载不均衡度
-                self.current_token[k, exp, 7] = 0.0   # 预留特征
+                self.current_token[k, exp, 3] = 0.0
+                self.current_token[k, exp, 4] = 0.0
+                self.current_token[k, exp, 5] = 0.0
+                self.current_token[k, exp, 6] = 0.0
+                self.current_token[k, exp, 7] = 0.0
                 
-        # init expert node
         self.expert_nodes = self.current_token
-
-        # init expert_load (GPU节点特征)
-        # 优化后GPU节点特征：8维基础特征 + embedding_dim维
-        # [0]: 计算比率 (compute_ratio)
-        # [1]: 通信比率 (comm_ratio)
-        # [2]: 副本数 (replica_count)
-        # [3]: 队列长度 (queue_length)
-        # [4]: 缓存命中率 (cache_hit_rate)
-        # [5]: 负载变化率 (load_change_rate)
-        # [6]: 预留特征1
-        # [7]: 预留特征2
-        # [8:8+embedding_dim]: Expert embedding聚合
-        expert_load = np.zeros((self.batch_size, self.number_of_gpus , 8 + embedding_dim))
-        # print("init expert load")
+        
+        expert_load = np.zeros((self.batch_size, self.number_of_gpus, 8 + embedding_dim))
         for k in range(self.batch_size):
             for gp in range(self.number_of_gpus):
                 for ep in range(self.number_of_experts):
-                    # recv
-                    if self.history_expert_gpu[k, ep , gp] == 1:
-                        ratio_comm = (sum([data[k , ep, gpu] if self.history_expert_gpu[k , ep , gpu] == 0 else 0 for gpu in range(self.number_of_gpus)]) if ep // self.exp_per_gpu == gp else 0) 
-                        expert_load[k, gp , 1] += ratio_comm 
-                        expert_load[k, gp , 0] += (ratio_comm + data[k , ep, gp]) 
-                expert_load[k, gp , 2] = sum(self.history_expert_gpu[k , :, gp]) 
-                
-                # 初始化GPU历史记录
-                current_gpu_load = expert_load[k, gp, 0]
-                self.gpu_load_history[k][gp] = [current_gpu_load]
-                
-                # 动态统计特征（3-5维），初始化为0
-                expert_load[k, gp, 3] = 0.0   # 队列长度（初始为0）
-                expert_load[k, gp, 4] = 0.0   # 缓存命中率（初始为0）
-                expert_load[k, gp, 5] = 0.0   # 负载变化率（初始为0）
-                expert_load[k, gp, 6] = 0.0   # 预留特征1
-                expert_load[k, gp, 7] = 0.0   # 预留特征2
+                    if self.history_expert_gpu[k, ep, gp] == 1:
+                        ratio_comm = (sum([data[k, ep, gpu] if self.history_expert_gpu[k, ep, gpu] == 0 else 0 for gpu in range(self.number_of_gpus)]) if ep // self.exp_per_gpu == gp else 0)
+                        expert_load[k, gp, 1] += ratio_comm
+                        expert_load[k, gp, 0] += (ratio_comm + data[k, ep, gp])
+                expert_load[k, gp, 2] = sum(self.history_expert_gpu[k, :, gp])
+                expert_load[k, gp, 3] = 0.0
+                expert_load[k, gp, 4] = 0.0
+                expert_load[k, gp, 5] = 0.0
+                expert_load[k, gp, 6] = 0.0
+                expert_load[k, gp, 7] = 0.0
                          
         self.expert_load = expert_load
-
         self.gpu_nodes = self.expert_load
-        # 更新维度以匹配新的特征维度
-        self.ori_expert_load = np.zeros((self.batch_size, self.number_of_gpus , 8 + embedding_dim))
-        self.fast_expert_load = np.zeros((self.batch_size, self.number_of_gpus , 8 + embedding_dim))
+        self.ori_expert_load = np.zeros((self.batch_size, self.number_of_gpus, 8 + embedding_dim))
+        self.fast_expert_load = np.zeros((self.batch_size, self.number_of_gpus, 8 + embedding_dim))
         self.prophet_expert_load = np.zeros((self.batch_size, self.number_of_gpus, 8 + embedding_dim))
         
-        # Layer级别的初始放置方案管理（重构方案B，参考Magi的设计）
         if self.enable_layer_placement:
-            # 初始化layer级别的数据结构（batch_size在reset时确定）
             batch_size = self.history_expert_gpu.shape[0]
             n_e = self.history_expert_gpu.shape[1]
             n_g = self.history_expert_gpu.shape[2]
-            
-            # 参考Magi：使用numpy数组，第一维是layer
-            # initial_placements: [num_moe_layers, batch_size, n_e, n_g]
             self.initial_placements = np.zeros((self.num_moe_layers, batch_size, n_e, n_g), dtype=int)
-            # layer_placements: [max_iterations, num_moe_layers, batch_size, n_e, n_g]
             self.layer_placements = np.zeros((self.max_iterations_for_history, self.num_moe_layers, batch_size, n_e, n_g), dtype=int)
-            # 保持时间: [num_moe_layers, batch_size, n_e, n_g]
             self.layer_placement_keep_time = np.zeros((self.num_moe_layers, batch_size, n_e, n_g), dtype=int)
-            
-            # 初始化所有layer的初始放置方案p0（默认：每个expert在原始GPU上）
-            default_p0 = self.history_expert_gpu.copy()  # [batch_size, n_e, n_g]
+            default_p0 = self.history_expert_gpu.copy()
             for layer_id in range(self.num_moe_layers):
                 self.initial_placements[layer_id] = default_p0.copy()
-            
             self._initialized_layer_structures = True
             self.current_layer = 0
         
-        # 不再需要复制固定字段（已删除）
         return self.expert_nodes, self.gpu_links, self.gpu_nodes, self.history_expert_gpu
 
 
@@ -419,19 +343,8 @@ class Simulate_Env:
         # CRITICAL FIX: 临时保存当前全局放置方案和历史记录
         # 确保所有历史记录都被正确保存，以便后续恢复
         saved_history = self.history_expert_gpu.copy()
-        # 保存历史记录（用于统计特征计算）
-        # 注意：expert_load_history是per-layer的，不需要保存和恢复（因为我们要使用该layer的历史）
-        # CRITICAL FIX: 深拷贝GPU历史记录，确保恢复时不会影响原始数据
-        if hasattr(self, 'gpu_load_history') and self.gpu_load_history:
-            saved_gpu_history = []
-            for batch_dict in self.gpu_load_history:
-                if isinstance(batch_dict, dict):
-                    saved_gpu_history.append(dict(batch_dict))  # 深拷贝字典
-                else:
-                    saved_gpu_history.append({})  # 如果格式不对，使用空字典
-        else:
-            saved_gpu_history = []
-        
+        saved_expert_history = self.expert_load_history
+        saved_gpu_history = self.gpu_load_history
         # 使用指定layer的放置方案
         self.history_expert_gpu = replica_map.copy()
         
@@ -521,40 +434,10 @@ class Simulate_Env:
                         expert_load[k, gp, 0] += (ratio_comm + data[k, ep, gp])
                 expert_load[k, gp, 2] = sum(self.history_expert_gpu[k, :, gp])
                 
-                # GPU统计特征（3-5维）：基于全局历史记录计算
-                current_gpu_load = expert_load[k, gp, 0]
-                
-                # [3]: 队列长度
-                if gp in self.gpu_load_history[k] and len(self.gpu_load_history[k][gp]) >= 2:
-                    history = self.gpu_load_history[k][gp]
-                    avg_load = np.mean(history[:-1])
-                    queue_length = max(0, current_gpu_load - avg_load)
-                    expert_load[k, gp, 3] = np.clip(queue_length, 0.0, 1e3)
-                else:
-                    expert_load[k, gp, 3] = 0.0
-                
-                # [4]: 缓存命中率
-                replica_mask = self.history_expert_gpu[k, :, gp].astype(bool)
-                if np.any(replica_mask):
-                    cached_tokens = np.sum(data[k, replica_mask, gp])
-                    total_tokens = np.sum(data[k, :, gp])
-                    cache_hit_rate = cached_tokens / max(total_tokens, 1.0)
-                    expert_load[k, gp, 4] = np.clip(cache_hit_rate, 0.0, 1.0)
-                else:
-                    expert_load[k, gp, 4] = 0.0
-                
-                # [5]: 负载变化率
-                if gp in self.gpu_load_history[k] and len(self.gpu_load_history[k][gp]) >= 2:
-                    history = self.gpu_load_history[k][gp]
-                    avg_historical_load = np.mean(history[:-1])
-                    if avg_historical_load > 1e-6:
-                        load_change_rate = (current_gpu_load - avg_historical_load) / avg_historical_load
-                        expert_load[k, gp, 5] = np.clip(load_change_rate, -1.0, 1.0)
-                    else:
-                        expert_load[k, gp, 5] = 0.0
-                else:
-                    expert_load[k, gp, 5] = 0.0
-                
+                # GPU统计特征（3-5维）：为简化状态，仅使用当前放置计算，历史相关特征统一置0
+                expert_load[k, gp, 3] = 0.0   # 队列长度（简化为0）
+                expert_load[k, gp, 4] = 0.0   # 缓存命中率（简化为0）
+                expert_load[k, gp, 5] = 0.0   # 负载变化率（简化为0）
                 # [6-7]: 预留特征
                 expert_load[k, gp, 6] = 0.0
                 expert_load[k, gp, 7] = 0.0
@@ -570,28 +453,15 @@ class Simulate_Env:
         self.expert_load = expert_load
         self.gpu_nodes = self.expert_load
         
-        # 恢复全局放置方案和GPU历史记录
-        # 注意：expert_load_history是per-layer的，prepare_state_for_layer只读取，不修改
-        # 因此不需要保存和恢复expert_load_history
+        # 恢复全局放置方案（expert_load_history/gpu_load_history不再使用，无需恢复）
         expert_nodes = self.expert_nodes.copy()
         gpu_nodes = self.gpu_nodes.copy()
         gpu_links = self.gpu_links.copy()
         
-        # CRITICAL FIX: 恢复全局放置方案和GPU历史记录
-        # 确保在所有情况下都正确恢复，保持全局一致性
+        # 恢复全局放置方案和历史记录
         self.history_expert_gpu = saved_history
-        # GPU历史记录需要恢复，保持全局一致性
-        # CRITICAL FIX: 只有在saved_gpu_history不为空时才恢复，避免覆盖有效数据
-        if saved_gpu_history and len(saved_gpu_history) > 0:
-            # 确保saved_gpu_history的格式正确
-            if len(saved_gpu_history) == len(self.gpu_load_history) or len(self.gpu_load_history) == 0:
-                self.gpu_load_history = saved_gpu_history
-            else:
-                # 如果长度不匹配，只恢复匹配的部分
-                min_len = min(len(saved_gpu_history), len(self.gpu_load_history))
-                for i in range(min_len):
-                    if isinstance(saved_gpu_history[i], dict):
-                        self.gpu_load_history[i] = dict(saved_gpu_history[i])
+        self.expert_load_history = saved_expert_history
+        self.gpu_load_history = saved_gpu_history
         
         return expert_nodes, gpu_links, gpu_nodes
     
@@ -611,17 +481,9 @@ class Simulate_Env:
         Returns:
             new_placement: [batch_size, n_e, n_g] 更新后的放置方案
         """
-        # 保存全局放置方案和GPU历史记录（用于恢复）
-        # 关键设计：Expert负载历史是per-layer的，应该被更新，不需要恢复
-        # GPU负载历史是全局的，需要保存和恢复，避免layer级别的操作影响全局历史
+        # 保存全局放置方案（用于恢复）
+        # Expert负载历史/GPU负载历史已简化为不使用，无需保存
         saved_history = self.history_expert_gpu.copy()
-        # 保存该layer的expert历史记录（用于可能的回滚，但通常不需要）
-        saved_expert_history_layer = None
-        if (self.expert_load_history is not None and 
-            layer_id < len(self.expert_load_history)):
-            saved_expert_history_layer = [dict(h) for h in self.expert_load_history[layer_id]]
-        # 保存GPU历史记录（全局的，需要恢复）
-        saved_gpu_history = [dict(h) for h in self.gpu_load_history] if hasattr(self, 'gpu_load_history') and self.gpu_load_history else []
         
         # 使用当前layer的放置方案（临时替换）
         self.history_expert_gpu = current_placement.copy()
@@ -639,108 +501,128 @@ class Simulate_Env:
             expert_index, gpu_index, data, state, faster=faster, layer_id=layer_id
         )
         
-        # 恢复全局放置方案
-        # 关键设计：
-        # 1. expert_load_history[layer_id]已经被更新（这是正确的，因为它是per-layer的）
-        # 2. GPU历史记录不需要恢复，因为在step中我们已经通过update_history=False避免了更新
-        # 3. 但是，为了安全起见，我们仍然恢复GPU历史记录（以防有其他地方更新了）
+        # 恢复全局放置方案（expert_load_history/gpu_load_history不再使用）
         self.history_expert_gpu = saved_history
-        if saved_gpu_history:
-            self.gpu_load_history = saved_gpu_history
         
         return new_placement
     
     def step_layer_multi(self, layer_id, expert_index, gpu_mask, data, current_placement, state=None, faster=True):
         """
-        为指定layer执行step操作（支持多GPU选择），返回更新后的放置方案
+        为指定layer执行step操作（支持多GPU选择），返回更新后的放置方案。
+        
+        与 step_layer 的“单 GPU + toggle”不同，这里将 gpu_mask 解释为：
+        - 对于给定 expert，在非 owner GPU 上的“目标副本集合”；
+        - 本次动作会直接把该 expert 的副本布局重写为：
+            {owner_gpu} ∪ {mask 中取出的若干候选 GPU}，
+          其它 GPU 上的副本一律删除。
+        
+        这样一次动作可以同时执行 add/remove/move，多副本操作对 latency 的影响更显著。
         
         Args:
             layer_id: Layer索引
             expert_index: 选择的expert索引 [batch_size] 或 [1]
-            gpu_mask: GPU选择mask [batch_size, n_g]，每个位置0或1表示是否在该GPU上创建副本
+            gpu_mask: GPU选择mask [batch_size, n_g]，每个位置0或1表示是否将该GPU纳入“目标副本集合”
             data: [batch_size, n_e, n_g] 输入数据
             current_placement: [batch_size, n_e, n_g] 当前放置方案
             state: 时间步索引（可选，如果为None则使用layer_id作为替代）
-            faster: 是否使用faster模式
+            faster: 是否使用faster模式（目前仅影响是否使用全局/增量更新逻辑）
         
         Returns:
             new_placement: [batch_size, n_e, n_g] 更新后的放置方案
         """
-        # 保存全局放置方案和GPU历史记录（用于恢复）
+        # 保存全局放置方案（用于恢复）
         saved_history = self.history_expert_gpu.copy()
-        saved_expert_history_layer = None
-        if (self.expert_load_history is not None and 
-            layer_id < len(self.expert_load_history)):
-            saved_expert_history_layer = [dict(h) for h in self.expert_load_history[layer_id]]
-        saved_gpu_history = [dict(h) for h in self.gpu_load_history] if hasattr(self, 'gpu_load_history') and self.gpu_load_history else []
-        
+
         # 使用当前layer的放置方案（临时替换）
         self.history_expert_gpu = current_placement.copy()
-        
+
         # 处理输入维度
         if len(expert_index.shape) == 0:
             expert_index = expert_index.reshape(1)
-        expert_selected = expert_index[0].item()
-        
+        expert_selected = int(expert_index[0].item())
+
         # 确保gpu_mask是numpy数组
         if not isinstance(gpu_mask, np.ndarray):
-            gpu_mask = gpu_mask.numpy() if hasattr(gpu_mask, 'numpy') else np.array(gpu_mask)
-        
+            gpu_mask = gpu_mask.numpy() if hasattr(gpu_mask, "numpy") else np.array(gpu_mask)
+
         # 处理batch维度
         if len(gpu_mask.shape) == 1:
             gpu_mask = gpu_mask.reshape(1, -1)
-        
+
         batch_size = gpu_mask.shape[0]
         n_g = gpu_mask.shape[1]
-        
-        # 对每个batch，在选中的GPU上创建/删除副本
+
+        # 副本上限配置
+        global_ratio_cap = getattr(configs, "global_replica_ratio_cap", 0.6)
+        per_exp_ratio_cap = getattr(configs, "per_expert_replica_cap_ratio", 0.5)
+        max_global_replicas = int(self.number_of_experts * self.number_of_gpus * global_ratio_cap)
+        # 每个 expert 在非 owner 上最多的副本数
+        max_per_expert_replicas = max(1, int(self.number_of_gpus * per_exp_ratio_cap))
+
         for k in range(min(batch_size, self.batch_size)):
-            has_replica_change = False
             expert_owner_gpu = expert_selected // self.exp_per_gpu
-            
-            # 遍历所有GPU，根据mask创建/删除副本
-            for gpu_idx in range(n_g):
-                if gpu_mask[k, gpu_idx] > 0.5:  # 选中该GPU
-                    if expert_owner_gpu != gpu_idx:  # 不能在expert原本所在的GPU上创建副本
-                        if faster:
-                            # DIAGNOSIS FIX: 放宽总副本数限制（从15%增加到30%），允许更多副本创建
-                            # 创建副本前检查总副本数限制
-                            current_replicas = np.sum(self.history_expert_gpu[k, :, :])
-                            max_replicas = int(self.number_of_experts * self.number_of_gpus * 0.30)  # 从0.15增加到0.30
-                            if current_replicas < max_replicas:
-                                # 切换副本状态（创建或删除）
-                                self.history_expert_gpu[k, expert_selected, gpu_idx] ^= 1
-                                has_replica_change = True
-                        else:
-                            # 非faster模式，直接切换
-                            self.history_expert_gpu[k, expert_selected, gpu_idx] ^= 1
-                            has_replica_change = True
-            
-            # 向量化更新专家节点
-            self._update_expert_nodes_vectorized(k, data, layer_id=layer_id)
-            
-            # 根据是否有副本变化选择更新策略
-            update_gpu_history = False  # layer级别操作不更新GPU历史
-            if has_replica_change:
-                # 有副本变化，需要更新GPU链接和节点
-                # 对于多GPU选择，使用向量化方法更新（更简单）
-                self._update_gpu_links_vectorized(k, data)
-                self._update_gpu_nodes_vectorized(k, data, update_history=update_gpu_history)
+
+            # 当前行与候选 GPU
+            old_row = self.history_expert_gpu[k, expert_selected, :].copy()
+
+            # 候选 GPU：mask>0.5 且不是 owner
+            candidate_gpus = [g for g in range(n_g) if gpu_mask[k, g] > 0.5 and g != expert_owner_gpu]
+
+            if len(candidate_gpus) == 0:
+                # 没有候选，退化为“仅保留 owner”，清理所有非 owner 副本
+                new_row = np.zeros_like(old_row)
+                new_row[expert_owner_gpu] = 1
             else:
-                # 没有副本变化，但数据可能变化
-                self._update_gpu_links_vectorized(k, data)
-                self._update_gpu_nodes_vectorized(k, data, update_history=update_gpu_history)
-            
+                # 基于该 expert 在各 GPU 上的 token 负载选出 Top-K 候选（高负载优先）
+                exp_load_on_gpus = data[k, expert_selected, :].copy()
+                sorted_gpus = sorted(
+                    candidate_gpus, key=lambda g: float(exp_load_on_gpus[g]), reverse=True
+                )
+                top_k = sorted_gpus[: max_per_expert_replicas]
+
+                new_row = np.zeros_like(old_row)
+                new_row[expert_owner_gpu] = 1
+                for g in top_k:
+                    new_row[g] = 1
+
+            # 全局副本总量约束：如果新布局超出全局上限，则按负载再次裁剪
+            current_total = int(np.sum(self.history_expert_gpu))
+            old_row_replicas = int(np.sum(old_row))
+            new_row_replicas = int(np.sum(new_row))
+            projected_total = current_total - old_row_replicas + new_row_replicas
+
+            if projected_total > max_global_replicas:
+                overload = projected_total - max_global_replicas
+                non_owner_indices = [g for g in range(n_g) if g != expert_owner_gpu and new_row[g] == 1]
+                # 按该 expert 在 GPU 上的负载从低到高删除（保留高负载位置）
+                exp_load_on_gpus = data[k, expert_selected, :].copy()
+                non_owner_sorted = sorted(
+                    non_owner_indices, key=lambda g: float(exp_load_on_gpus[g])
+                )
+                for g in non_owner_sorted:
+                    if overload <= 0:
+                        break
+                    new_row[g] = 0
+                    overload -= 1
+
+            # 写回新的副本布局
+            self.history_expert_gpu[k, expert_selected, :] = new_row
+
+            # 向量化更新专家节点（带 per-layer 历史）
+            self._update_expert_nodes_vectorized(k, data, layer_id=layer_id)
+
+            # 链路 + GPU 节点全量更新（batch_size=1，开销可以接受）
+            self._update_gpu_links_vectorized(k, data)
+            self._update_gpu_nodes_vectorized(k, data, update_history=False)
+
             self.gpu_nodes = self.expert_load
             self.expert_nodes = self.current_token
-        
+
         new_placement = self.history_expert_gpu.copy()
-        
+
         # 恢复全局放置方案
         self.history_expert_gpu = saved_history
-        if saved_gpu_history:
-            self.gpu_load_history = saved_gpu_history
-        
+
         return new_placement
 
     def _update_gpu_links_vectorized(self, k, data):
@@ -851,7 +733,7 @@ class Simulate_Env:
     
     def _update_gpu_nodes_vectorized(self, k, data, update_history=True):
         """
-        向量化更新GPU节点（增强版本：包含动态统计特征）
+        向量化更新GPU节点（简化版本：仅使用当前负载与副本数）
         
         Args:
             k: batch索引
@@ -860,113 +742,43 @@ class Simulate_Env:
                            False时只读取历史记录计算统计特征，不更新历史
                            用于layer级别操作，避免影响全局GPU历史
         """
-        # 重置expert_load（除了固定字段）
-        self.expert_load[k, :, 0] = 0  # 计算比率
-        self.expert_load[k, :, 1] = 0  # 通信比率
+        # 重置expert_load：只关注计算比率和通信比率
+        self.expert_load[k, :, 0] = 0.0  # 计算比率
+        self.expert_load[k, :, 1] = 0.0  # 通信比率
         
-        # 向量化计算：为每个GPU计算负载
+        # 向量化计算：为每个GPU计算当前负载与通信量
         for gp in range(self.number_of_gpus):
-            # 获取该GPU上的所有专家副本（向量化）
             replica_mask = self.history_expert_gpu[k, :, gp].astype(bool)
-            
             if np.any(replica_mask):
-                # 向量化计算：计算比率（所有有副本的专家）
-                # 计算比率 = 本地令牌 + 需要从其他GPU传输的令牌
                 for ep in range(self.number_of_experts):
                     if replica_mask[ep]:
                         ep_rank = ep // self.exp_per_gpu
                         if ep_rank == gp:
-                            # 原始GPU，需要从其他GPU接收令牌（向量化）
                             other_gpu_mask = ~self.history_expert_gpu[k, ep, :].astype(bool)
                             ratio_comm = np.sum(data[k, ep, :] * other_gpu_mask)
                         else:
-                            ratio_comm = 0
-                        
-                        # 稳定性检查：限制通信比率和计算比率在合理范围内
+                            ratio_comm = 0.0
                         ratio_comm = np.clip(ratio_comm, 0.0, 1e6)
                         compute_ratio = np.clip(ratio_comm + data[k, ep, gp], 0.0, 1e6)
                         self.expert_load[k, gp, 1] += ratio_comm
                         self.expert_load[k, gp, 0] += compute_ratio
-            
-            # 副本数（向量化）
+            # 副本数
             replica_count = np.sum(replica_mask)
-            # 稳定性检查：副本数应该为非负整数，限制在合理范围（0~n_e）
             replica_count = np.clip(replica_count, 0, self.number_of_experts)
             self.expert_load[k, gp, 2] = replica_count
-        
-        # 动态统计特征（3-5维）：基于GPU历史记录计算
-        # 关键设计：GPU历史记录是全局的，反映跨layer的累积负载
-        for gp in range(self.number_of_gpus):
-            current_load = self.expert_load[k, gp, 0]
-            
-            # 更新历史记录（如果允许）
-            if update_history:
-                if gp not in self.gpu_load_history[k]:
-                    self.gpu_load_history[k][gp] = []
-                self.gpu_load_history[k][gp].append(current_load)
-                # 保持历史窗口大小
-                if len(self.gpu_load_history[k][gp]) > self.history_window:
-                    self.gpu_load_history[k][gp] = self.gpu_load_history[k][gp][-self.history_window:]
-            
-            # 使用历史记录计算统计特征（即使不更新历史，也要读取历史）
-            if gp in self.gpu_load_history[k]:
-                history = self.gpu_load_history[k][gp]
-            else:
-                history = []
-            
-            # [3]: 队列长度（pending tasks）- 估算为当前负载与平均负载的差异
-            queue_length = 0.0
-            if len(history) >= 2:
-                avg_load = np.mean(history[:-1])  # 排除当前值
-                queue_length = max(0, current_load - avg_load)
-                # 稳定性检查：限制队列长度在合理范围内（0~1e3）
-                queue_length = np.clip(queue_length, 0.0, 1e3)
-                self.expert_load[k, gp, 3] = queue_length
-                self.gpu_queue_length[k, gp] = queue_length
-            else:
-                self.expert_load[k, gp, 3] = 0.0
-                self.gpu_queue_length[k, gp] = 0.0
-            
-            # [4]: 缓存命中率（expert已在GPU上的比例）
-            # 计算该GPU上已有副本的专家在处理当前请求中的比例
-            replica_mask = self.history_expert_gpu[k, :, gp].astype(bool)
-            cache_hit_rate = 0.0
-            if np.any(replica_mask):
-                # 缓存命中 = 在该GPU上有副本的专家的令牌数 / 总请求令牌数
-                cached_tokens = np.sum(data[k, replica_mask, gp])
-                total_tokens = np.sum(data[k, :, gp])
-                cache_hit_rate = cached_tokens / max(total_tokens, 1.0)
-                # 稳定性检查：缓存命中率应该在0~1范围
-                cache_hit_rate = np.clip(cache_hit_rate, 0.0, 1.0)
-                self.expert_load[k, gp, 4] = cache_hit_rate
-                self.expert_cache_hit_rate[k, gp] = cache_hit_rate
-            else:
-                self.expert_load[k, gp, 4] = 0.0
-                self.expert_cache_hit_rate[k, gp] = 0.0
-            
-            # [5]: 负载变化率（当前负载相对于历史平均的变化）
-            load_change_rate = 0.0
-            if len(history) >= 2:
-                avg_historical_load = np.mean(history[:-1])
-                if avg_historical_load > 1e-6:  # 使用epsilon防止除零
-                    load_change_rate = (current_load - avg_historical_load) / avg_historical_load
-                    # 稳定性检查：限制负载变化率在合理范围内（-1~1）
-                    load_change_rate = np.clip(load_change_rate, -1.0, 1.0)
-                    self.expert_load[k, gp, 5] = load_change_rate
-                else:
-                    self.expert_load[k, gp, 5] = 0.0
-            else:
-                self.expert_load[k, gp, 5] = 0.0
-            
-            # [6]: 预留特征1
-            self.expert_load[k, gp, 6] = 0.0
-            
-            # [7]: 预留特征2
-            self.expert_load[k, gp, 7] = 0.0
+            # 历史相关统计统一置0
+            self.expert_load[k, gp, 3] = 0.0  # 队列长度
+            self.expert_load[k, gp, 4] = 0.0  # 缓存命中率
+            self.expert_load[k, gp, 5] = 0.0  # 负载变化率
+            self.expert_load[k, gp, 6] = 0.0  # 预留1
+            self.expert_load[k, gp, 7] = 0.0  # 预留2
+            # 同步占位数组
+            self.gpu_queue_length[k, gp] = 0.0
+            self.expert_cache_hit_rate[k, gp] = 0.0
     
     def _update_gpu_nodes_incremental(self, k, expert_selected, gpu_selected, data, is_add_replica, update_history=True):
         """
-        增量更新GPU节点（只更新受影响的GPU）
+        增量更新GPU节点（简化版本：只使用当前负载与副本数）
         
         Args:
             k: batch索引
@@ -985,11 +797,9 @@ class Simulate_Env:
         
         for gp in affected_gpus:
             # 重新计算该GPU的负载（0-2维）
-            self.expert_load[k, gp, 0] = 0
-            self.expert_load[k, gp, 1] = 0
-            
+            self.expert_load[k, gp, 0] = 0.0
+            self.expert_load[k, gp, 1] = 0.0
             replica_mask = self.history_expert_gpu[k, :, gp].astype(bool)
-            
             if np.any(replica_mask):
                 for ep in range(self.number_of_experts):
                     if replica_mask[ep]:
@@ -998,78 +808,20 @@ class Simulate_Env:
                             other_gpu_mask = ~self.history_expert_gpu[k, ep, :].astype(bool)
                             ratio_comm = np.sum(data[k, ep, :] * other_gpu_mask)
                         else:
-                            ratio_comm = 0
-                        
-                        # 稳定性检查：限制通信比率和计算比率在合理范围内
+                            ratio_comm = 0.0
                         ratio_comm = np.clip(ratio_comm, 0.0, 1e6)
                         compute_ratio = np.clip(ratio_comm + data[k, ep, gp], 0.0, 1e6)
                         self.expert_load[k, gp, 1] += ratio_comm
                         self.expert_load[k, gp, 0] += compute_ratio
-            
             self.expert_load[k, gp, 2] = np.sum(replica_mask)
-            
-            # 更新历史记录和统计特征（3-5维）
-            # 关键设计：GPU历史记录是全局的，反映跨layer的累积负载
-            current_load = self.expert_load[k, gp, 0]
-            
-            # 更新历史记录（如果允许）
-            if update_history:
-                if gp not in self.gpu_load_history[k]:
-                    self.gpu_load_history[k][gp] = []
-                self.gpu_load_history[k][gp].append(current_load)
-                if len(self.gpu_load_history[k][gp]) > self.history_window:
-                    self.gpu_load_history[k][gp] = self.gpu_load_history[k][gp][-self.history_window:]
-            
-            # 使用历史记录计算统计特征（即使不更新历史，也要读取历史）
-            if gp in self.gpu_load_history[k]:
-                history = self.gpu_load_history[k][gp]
-            else:
-                history = []
-            
-            # [3]: 队列长度（pending tasks）- 估算为当前负载与平均负载的差异
-            queue_length = 0.0
-            if len(history) >= 2:
-                avg_load = np.mean(history[:-1])  # 排除当前值（如果更新了历史）
-                queue_length = max(0, current_load - avg_load)
-                # 稳定性检查：限制队列长度在合理范围内（0~1e3）
-                queue_length = np.clip(queue_length, 0.0, 1e3)
-                self.expert_load[k, gp, 3] = queue_length
-                self.gpu_queue_length[k, gp] = queue_length
-            else:
-                self.expert_load[k, gp, 3] = 0.0
-                self.gpu_queue_length[k, gp] = 0.0
-            
-            # [4]: 缓存命中率（expert已在GPU上的比例）
-            cache_hit_rate = 0.0
-            if np.any(replica_mask):
-                cached_tokens = np.sum(data[k, replica_mask, gp])
-                total_tokens = np.sum(data[k, :, gp])
-                cache_hit_rate = cached_tokens / max(total_tokens, 1.0)
-                # 稳定性检查：缓存命中率应该在0~1范围
-                cache_hit_rate = np.clip(cache_hit_rate, 0.0, 1.0)
-                self.expert_load[k, gp, 4] = cache_hit_rate
-                self.expert_cache_hit_rate[k, gp] = cache_hit_rate
-            else:
-                self.expert_load[k, gp, 4] = 0.0
-                self.expert_cache_hit_rate[k, gp] = 0.0
-            
-            # [5]: 负载变化率（当前负载相对于历史平均的变化）
-            load_change_rate = 0.0
-            if len(history) >= 2:
-                avg_historical_load = np.mean(history[:-1])
-                if avg_historical_load > 1e-6:  # 使用epsilon防止除零
-                    load_change_rate = (current_load - avg_historical_load) / avg_historical_load
-                    # 稳定性检查：限制负载变化率在合理范围内（-1~1）
-                    load_change_rate = np.clip(load_change_rate, -1.0, 1.0)
-                    self.expert_load[k, gp, 5] = load_change_rate
-                else:
-                    self.expert_load[k, gp, 5] = 0.0
-            else:
-                self.expert_load[k, gp, 5] = 0.0
-            
-            # [6-7]: 预留特征
+            # 历史相关统计统一置0
+            self.expert_load[k, gp, 3] = 0.0
+            self.expert_load[k, gp, 4] = 0.0
+            self.expert_load[k, gp, 5] = 0.0
             self.expert_load[k, gp, 6] = 0.0
             self.expert_load[k, gp, 7] = 0.0
+            self.gpu_queue_length[k, gp] = 0.0
+            self.expert_cache_hit_rate[k, gp] = 0.0
     
     def _update_expert_nodes_vectorized(self, k, data, layer_id=None):
         """
@@ -1082,7 +834,7 @@ class Simulate_Env:
                     如果提供layer_id，则使用per-layer的历史记录
         """
         # 向量化计算所有专家的特征
-            # [0]: 当前负载（所有GPU上的令牌总数）
+        # [0]: 当前负载（所有GPU上的令牌总数）
         current_loads = np.sum(data[k, :, :], axis=1)
         # 稳定性检查：限制负载在合理范围内（0~1e6）
         current_loads = np.clip(current_loads, 0.0, 1e6)
