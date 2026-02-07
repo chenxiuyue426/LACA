@@ -201,27 +201,6 @@ Agent utility functions, including:
 ### `fmoe/models/routing_predictor.py`
 LSTM routing predictor implementation
 
-### `scripts/`
-Collection of training and evaluation scripts
-
-## Experimental Results
-
-LACA has been validated for scalability under multiple configurations:
-
-- **Number of Experts**: 32, 64
-- **Number of GPUs**: 32, 64
-- **Network Bandwidth**: 100GB/s, 200GB/s, 300GB/s
-
-Experimental results are saved in `saved_finetune_scalability_*` directories.
-
-## Visualization Tools
-
-The project provides several visualization tools:
-
-- `visualize_training.py`: Visualize training process
-- `plot_convergence_curve.py`: Plot convergence curves
-- `visualize_long_term_predictions.py`: Visualize long-term prediction results
-
 ## Citation
 
 If you use LACA, please cite:
